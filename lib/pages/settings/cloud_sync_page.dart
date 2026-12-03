@@ -114,6 +114,7 @@ class _CloudSyncPageState extends State<CloudSyncPage> {
       await _syncService.syncInboxToLocal(
         context.read<RecordProvider>(),
         aiConfig: context.read<SettingsProvider>().settings.ai,
+        userProfile: context.read<OnboardingProvider>().state.profile,
         onUsage: context.read<UsageProvider>().addUsage,
         ackOnServer: false,
       );

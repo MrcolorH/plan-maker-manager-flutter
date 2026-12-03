@@ -816,6 +816,30 @@ class RecordProvider extends ChangeNotifier {
     );
   }
 
+  /// 导入外部运动消耗条目（如 QQ 机器人同步）：
+  /// 一律作为计划外「临时练」（kind: 'exercise'）新增并自动打卡计入当日消耗。
+  Future<void> importExternalExerciseEntry(
+    String date, {
+    required String content,
+    required int calories,
+    String? detail,
+    List<FoodBreakdownItem>? items,
+    String source = 'qq_bot',
+  }) async {
+    await addDayEntry(
+      date,
+      kind: 'exercise',
+      slot: '',
+      content: content.trim().isNotEmpty ? content.trim() : '临时运动',
+      calories: calories,
+      note: 'QQ机器人同步',
+      source: source,
+      detail: detail,
+      items: items,
+      autoCheck: true,
+    );
+  }
+
   /// 更新某天某条快照的内容（编辑弹窗保存）；不触碰打卡状态（由调用方决定是否 toggleCheck）
   Future<void> updateDayEntry(String date, DayEntry updated) async {
     final list = store.dayEntries[date];

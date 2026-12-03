@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:jianfei_dazi/models/plan_data.dart';
 import 'package:jianfei_dazi/models/records.dart';
+import 'package:jianfei_dazi/models/settings.dart';
 import 'package:jianfei_dazi/providers/record_provider.dart';
 import 'package:jianfei_dazi/services/storage_service.dart';
 import 'package:jianfei_dazi/utils/calorie_utils.dart';
@@ -338,6 +339,59 @@ void main() {
 
       // 验证 dayActive 与连续打卡
       expect(dayActive(provider.store, date), isTrue);
+    });
+
+    test('7. 导入 QQ 运动消耗：即使当天已有计划运动，也一律新增为临时练并计入消耗', () async {
+      const date = '2026-12-03';
+      final planEx = DayEntry(
+        id: 'snap_plan_ex',
+        kind: 'exercise',
+        time: '19:00',
+        content: '晚间快走',
+        calories: 180,
+        source: 'plan',
+        planItemId: 'ex_plan_1',
+        detached: false,
+      );
+      provider.store.dayEntries[date] = [planEx];
+
+      await provider.importExternalExerciseEntry(
+        date,
+        content: '【夜跑与跳绳】\n慢跑 30 分钟，跳绳 10 分钟',
+        calories: 350,
+        detail: '慢跑30分钟≈240，跳绳10分钟≈110，合计350',
+        items: const [
+          FoodBreakdownItem(name: '慢跑', portion: '30分钟', calories: 240),
+          FoodBreakdownItem(name: '跳绳', portion: '10分钟', calories: 110),
+        ],
+        source: 'qq_bot',
+      );
+
+      final entries = provider.store.dayEntries[date]!;
+      expect(entries.length, 2, reason: '不应覆盖当天计划运动，应新增临时练条目');
+
+      final untouchedPlan = entries.firstWhere((e) => e.isPlan);
+      expect(untouchedPlan.content, '晚间快走');
+      expect(provider.isEntryChecked(date, untouchedPlan), isFalse);
+
+      final tempEx = entries.firstWhere((e) => !e.isPlan && e.kind == 'exercise');
+      expect(tempEx.source, 'qq_bot');
+      expect(tempEx.slot, '');
+      expect(tempEx.calories, 350);
+      expect(tempEx.note, 'QQ机器人同步');
+      expect(tempEx.items?.length, 2);
+      expect(provider.isEntryChecked(date, tempEx), isTrue);
+      expect(provider.store.checkRecords[date]?['temp:${tempEx.id}'], isNotNull);
+
+      final summary = dailySummary(
+        PlanData.empty(),
+        AppSettings(tdee: 1800),
+        provider.store,
+        date,
+      );
+      expect(summary.tempBurn, 350);
+      expect(summary.exerciseBurn, 350);
+      expect(summary.burn, 2150);
     });
   });
 }

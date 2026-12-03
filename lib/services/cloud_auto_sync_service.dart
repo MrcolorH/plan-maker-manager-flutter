@@ -216,6 +216,7 @@ class CloudAutoSyncService with WidgetsBindingObserver {
       final previewCount = await sync.syncInboxToLocal(
         _record!,
         aiConfig: _settings!.settings.ai,
+        userProfile: _onboarding?.state.profile,
         onUsage: _usage!.addUsage,
         ackOnServer: false,
       );
@@ -244,6 +245,7 @@ class CloudAutoSyncService with WidgetsBindingObserver {
     final inboxCount = await sync.syncInboxToLocal(
       _record!,
       aiConfig: _settings!.settings.ai,
+      userProfile: _onboarding?.state.profile,
       onUsage: _usage!.addUsage,
       ackOnServer: true,
     );
@@ -265,6 +267,7 @@ class CloudAutoSyncService with WidgetsBindingObserver {
     await SyncService().syncInboxToLocal(
       _record!,
       aiConfig: _settings!.settings.ai,
+      userProfile: _onboarding?.state.profile,
       onUsage: _usage!.addUsage,
       ackOnServer: false,
     );

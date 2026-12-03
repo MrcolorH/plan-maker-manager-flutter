@@ -47,8 +47,8 @@ def check_service_status():
 
     return local_ok
 
-# 知轻中国营养学会专业营养师标准结构化转换提示词 (输入框保留完整菜名、做法与全部食材，不限字数，绝不省略)
-ZHIQING_AI_PROMPT = """你是中国营养学会专业营养师。请把用户输入的餐食描述及AI助手的长文估算回复，精准转换为标准的纯 JSON 对象，用于录入到“知轻”健康 App 的记录输入框中。
+# 知轻中国营养学会专业营养师标准结构化转换提示词 (餐食摄入)
+ZHIQING_MEAL_PROMPT = """你是中国营养学会专业营养师。请把用户输入的餐食描述及AI助手的长文估算回复，精准转换为标准的纯 JSON 对象，用于录入到“知轻”健康 App 的记录输入框中。
 
 【核心规则】
 1. content 字段（用于知轻 App 的记录输入框，不限字数，供用户日后回顾这顿吃了什么、怎么做的）：
@@ -60,7 +60,83 @@ ZHIQING_AI_PROMPT = """你是中国营养学会专业营养师。请把用户输
 4. slot 字段：根据用户描述中的餐次时间词（如早/中/晚/下午茶/夜宵）或食物属性（如奶茶/咖啡/小零食/水果等加餐）智能判定为 "breakfast"、"lunch"、"dinner" 或 "snack"。
 
 严格只返回一个标准 JSON 对象，不要输出任何其他文字、解释或 markdown 代码块：
-{"name":"规范菜名","slot":"breakfast|lunch|dinner|snack","content":"输入框完整详实描述（含菜名、做法步骤与具体食材清单）","calories":总热量整数kcal,"protein":蛋白质整数g,"carbs":碳水整数g,"fat":脂肪整数g,"items":[{"name":"食物名","portion":"重量或份量","calories":该项热量整数}],"detail":"一句话拆解"}"""
+{"kind":"meal","name":"规范菜名","slot":"breakfast|lunch|dinner|snack","content":"输入框完整详实描述（含菜名、做法步骤与具体食材清单）","calories":总热量整数kcal,"protein":蛋白质整数g,"carbs":碳水整数g,"fat":脂肪整数g,"items":[{"name":"食物名","portion":"重量或份量","calories":该项热量整数}],"detail":"一句话拆解"}"""
+
+# 知轻运动生理学专家标准结构化转换提示词 (运动消耗)
+ZHIQING_EXERCISE_PROMPT = """你是运动消耗估算与运动生理学专家。请把用户输入的运动描述或AI助手的运动消耗估算回复，精准转换为标准的纯 JSON 对象，用于录入到“知轻”健康 App 的临时运动记录中。
+
+【核心规则】
+1. 若文本中已给出明确的消耗卡路里数值，请以该数值为主并保证分项与总计严格一致；若仅描述了运动项目与时长/距离/组数，请按成人常见 MET 强度（默认 65kg，若文本提供体重则按实际体重）科学估算各项消耗。
+2. content 字段（用于知轻 App 的运动记录展示，供日后回顾）：
+   - 必须完整保留所有真实发生的运动项目、时长/距离/组数/强度及关键备注；
+   - 坚决剔除任何 AI 客套寒暄、问候语（如“萌萌帮主人算好啦”、“👉 请核对以上识别是否有误”等）与无关建议。
+3. items 数组拆解列出所有运动项目，每项包含：
+   - name: 运动项目名称（如 "室外慢跑"、"跳绳"、"哑铃弯举"、"静态拉伸"）
+   - portion: 时长、距离、组数或次数（如 "30分钟"、"1000个"、"5公里"、"4组共40次"）
+   - calories: 该子项预估消耗整数（kcal）
+   若只有一项运动，items 数组也包含该单项。
+4. calories 字段为总消耗整数（kcal），必须严格等于 items 各项 calories 之和。
+
+严格只返回一个标准 JSON 对象，不要输出任何其他文字、解释或 markdown 代码块：
+{"kind":"exercise","name":"运动概述名称（如：慢跑与拉伸）","content":"完整运动项目与时长描述","calories":总消耗整数kcal,"items":[{"name":"运动项目名","portion":"时长或运动量","calories":该项消耗整数}],"detail":"一句话分项拆解，如：慢跑30分钟≈220，静态拉伸10分钟≈30，合计250"}"""
+
+# 知轻自动判别提示词 (当用户直接发送通用“导入知轻”时自动区分饮食摄入还是运动消耗)
+ZHIQING_AUTO_PROMPT = """你是“知轻”健康助手，需要把用户输入或AI回复转换为纯 JSON 结构化记录。
+首先精准判断这段记录是【饮食摄入 (meal)】还是【运动消耗 (exercise)】：
+- 若描述的是跑步、快走、骑行、游泳、跳绳、健身房撸铁、打球、拉伸、爬山、消耗卡路里等体育锻炼，必须判为 "exercise"；
+- 若描述的是吃饭、菜品、饮料、零食、食材克数、营养素摄入等，判为 "meal"。
+
+要求：
+1. 无论哪种类型，都必须剔除 AI 寒暄客套与无关建议，完整保留真实食物/运动细节，严禁缩略为“等几项”。
+2. 若为 "meal"，严格返回：
+{"kind":"meal","name":"规范菜名","slot":"breakfast|lunch|dinner|snack","content":"完整菜品与食材步骤描述","calories":总热量整数kcal,"protein":蛋白质整数g,"carbs":碳水整数g,"fat":脂肪整数g,"items":[{"name":"食物名","portion":"重量或份量","calories":该项热量整数}],"detail":"一句话拆解"}
+3. 若为 "exercise"，严格返回：
+{"kind":"exercise","name":"运动概述名称","content":"完整运动项目与时长描述","calories":总消耗整数kcal,"items":[{"name":"运动项目名","portion":"时长或运动量","calories":该项消耗整数}],"detail":"一句话分项拆解"}
+
+严格只返回一个标准 JSON 对象，不要输出任何其他文字、解释或 markdown 代码块。"""
+
+GENERIC_SYNC_CMDS = {
+    "sync", "导入", "记入", "同步",
+    "导入知轻", "同步知轻", "记入知轻", "导入云端", "同步到知轻",
+    "导入知青", "同步知青", "记入知青"
+}
+
+QUALIFIER_ARGS = {
+    "早餐", "早饭", "午餐", "午饭", "中饭", "晚餐", "晚饭", "加餐", "零食",
+    "运动", "消耗", "运动消耗"
+}
+
+EXERCISE_KEYWORDS = ("运动", "消耗", "exercise", "burn", "workout", "加练", "锻炼", "健身")
+MEAL_KEYWORDS = ("早", "午", "中", "晚", "加餐", "零食", "food", "meal")
+
+def _detect_explicit_kind(cmd="", args=""):
+    """根据指令或前导修饰词显式识别记录类型 ('exercise' | 'meal' | None)"""
+    c = (cmd or "").lower().strip()
+    if any(k in c for k in EXERCISE_KEYWORDS):
+        return "exercise"
+    if any(k in c for k in MEAL_KEYWORDS):
+        return "meal"
+
+    if args:
+        a = args.strip()
+        first_word = a.split()[0].lower() if a.split() else ""
+        if first_word in {"运动", "消耗", "运动消耗"}:
+            return "exercise"
+        if first_word in {"早餐", "早饭", "午餐", "午饭", "中饭", "晚餐", "晚饭", "加餐", "零食"}:
+            return "meal"
+    return None
+
+def _strip_leading_qualifier(cmd, args):
+    """若通过通用指令（如 /导入 运动 慢跑30分钟）传入前导修饰词，剥离修饰词保留纯描述"""
+    if not args:
+        return ""
+    c = (cmd or "").lower().strip()
+    if c not in GENERIC_SYNC_CMDS:
+        return args.strip()
+    parts = args.strip().split(None, 1)
+    if parts and parts[0].lower() in QUALIFIER_ARGS:
+        return parts[1].strip() if len(parts) > 1 else ""
+    return args.strip()
 
 def _resolve_meal_slot(cmd="", args="", ai_slot=None, candidate_text="", user_raw=""):
     """
@@ -198,13 +274,23 @@ def build_rich_content_local(assistant_text, user_raw, items):
 
     return "\n".join(sections)
 
-def convert_via_ai(text, user_raw=""):
+def convert_via_ai(text, user_raw="", explicit_kind=None):
     """在 QQ 侧套用知轻专业提示词，调用本地 AI 引擎进行高精度结构化转换"""
-    if not text or len(text.strip()) < 10:
+    if not text or len(text.strip()) < 2:
         return None
 
-    user_ctx = f"\n用户原始输入/做菜描述：{user_raw}" if user_raw else ""
-    full_prompt = f"{ZHIQING_AI_PROMPT}\n\n待转换的餐品描述与估算回复：{user_ctx}\n{text.strip()}"
+    if explicit_kind == "exercise":
+        prompt_tpl = ZHIQING_EXERCISE_PROMPT
+        label = "待转换的运动描述或消耗估算回复："
+    elif explicit_kind == "meal":
+        prompt_tpl = ZHIQING_MEAL_PROMPT
+        label = "待转换的餐品描述与估算回复："
+    else:
+        prompt_tpl = ZHIQING_AUTO_PROMPT
+        label = "待转换的记录描述或估算回复："
+
+    user_ctx = f"\n用户原始输入/补充描述：{user_raw}" if user_raw else ""
+    full_prompt = f"{prompt_tpl}\n\n{label}{user_ctx}\n{text.strip()}"
 
     # 1. 优先调用本地 AI 网关 (QQMatrix Gemini Sidecar / OpenAI 兼容接口，响应仅需 3~9 秒)
     api_url = "http://127.0.0.1:8080/v1/chat/completions"
@@ -411,61 +497,77 @@ def handle_bind(qq_id, args):
 def handle_sync(qq_id, args, sender_name, cmd=""):
     # 候选文本提取优先级：
     # 1. 显式引用回复的消息 (QQMATRIX_QUOTED_TEXT)
-    # 2. 会话历史中助手的上一条消息 (QQMATRIX_PRECEDING_TEXT)
-    # 3. 命令行参数 (args)
+    # 2. 指令携带的实质描述参数 (剥离前导餐次/运动修饰词后非空)
+    # 3. 会话历史中助手的上一条消息 (QQMATRIX_PRECEDING_TEXT)
     quoted_raw = os.environ.get("QQMATRIX_QUOTED_TEXT", "").strip()
     preceding = os.environ.get("QQMATRIX_PRECEDING_TEXT", "").strip()
     reply_id = os.environ.get("QQMATRIX_REPLY_ID", "").strip()
 
-    # 剥离 CQ 码以识别是否包含可读文本（若用户引用了纯图片或拉取失败，禁止静默回退到上一顿记录）
+    # 剥离 CQ 码以识别是否包含可读文本（若用户引用了纯图片或拉取失败，禁止静默回退到上一条记录）
     quoted = re.sub(r'\[CQ:[^\]]+\]', '', quoted_raw).strip() if quoted_raw else ""
     if (reply_id or "[CQ:reply" in args) and not quoted:
-        print("⚠️ 未能读取到您引用的有效文字内容（可能引用的是纯图片或已过期消息），已取消本次导入以防误录上一顿记录。请长按引用机器人发出的热量估算文字消息再回复【导入知轻】，或直接复制文本发送。")
+        print("⚠️ 未能读取到您引用的有效文字内容（可能引用的是纯图片或已过期消息），已取消本次导入以防误录上一条记录。请长按引用机器人发出的热量估算文字消息再回复【导入知轻】或【导入运动】，也可直接发送：导入运动 慢跑30分钟。")
         return
 
-    candidate_text = quoted or preceding or args
+    explicit_kind = _detect_explicit_kind(cmd, args)
+    clean_args = _strip_leading_qualifier(cmd, args)
 
-    if not candidate_text:
-        print("💡 请长按引用某条包含餐品热量的消息并回复【导入知轻】，或在刚估算完热量后直接发送【导入知轻】即可同步至云端！")
+    if quoted:
+        candidate_text = quoted
+        source_mode = "quoted"
+    elif clean_args:
+        candidate_text = clean_args
+        source_mode = "args"
+    elif preceding:
+        candidate_text = preceding
+        source_mode = "preceding"
+    else:
+        print("💡 请长按引用包含热量估算的消息并回复【导入知轻】/【导入运动】，或直接发送如：导入运动 慢跑30分钟，跳绳10分钟！")
         return
 
-    # 1. 仅在非引用回复（紧接当前对话导入）时，才从日志补充用户最近一条做法描述；
-    #    若为引用回复历史消息，严禁抓取最新日志，以免将最近一餐的描述混入历史记录！
-    user_raw_desc = "" if quoted else get_last_user_message(qq_id)
+    # 1. 仅在延续上一轮对话导入时，才从日志补充用户最近一条原始描述；
+    #    引用历史消息或直接在指令里写明内容时，严禁抓取最新日志造成污染！
+    user_raw_desc = get_last_user_message(qq_id) if source_mode == "preceding" else ""
 
     # 2. 套用知轻专业提示词交由 AI 完成高精度结构化转换
-    ai_result = convert_via_ai(candidate_text, user_raw=user_raw_desc)
+    ai_result = convert_via_ai(candidate_text, user_raw=user_raw_desc, explicit_kind=explicit_kind)
 
     if not ai_result:
-        print("❌ AI 结构化解析失败：未能成功将餐品估算长文转换为有效营养数据，已取消本次导入。请检查大模型网关状态后重试。")
+        print("❌ AI 结构化解析失败：未能成功将估算内容转换为有效数据，已取消本次导入。请检查大模型网关状态后重试。")
         return
 
-    # 3. 智能判定餐次 slot (显式指令 > AI语义 > 当前时间兜底)
-    ai_slot = ai_result.get("slot") if ai_result else None
-    resolved_slot = _resolve_meal_slot(cmd, args, ai_slot, candidate_text, user_raw_desc)
+    ai_kind = str(ai_result.get("kind") or "").lower().strip()
+    final_kind = explicit_kind or ("exercise" if ai_kind == "exercise" else "meal")
+    is_exercise = final_kind == "exercise"
 
-    # 4. 组装发送给知轻云端服务的负载 (纯由 AI 结构化解析结果与 slot 判定驱动)
+    # 3. 智能判定餐次 slot (仅餐食需要；运动固定为空)
+    ai_slot = ai_result.get("slot") if ai_result else None
+    resolved_slot = "" if is_exercise else _resolve_meal_slot(cmd, args, ai_slot, candidate_text, user_raw_desc)
+
+    # 4. 组装发送给知轻云端服务的负载
     url = f"{SERVER_BASE}/internal/hooks/skill-exit"
-    meal_name = ai_result.get("name") or ""
-    content_text = ai_result.get("content") or ""
-    if meal_name and not content_text.startswith(f"【{meal_name}】"):
-        rich_content = f"【{meal_name}】\n{content_text}".strip()
+    item_name = (ai_result.get("name") or "").strip()
+    content_text = (ai_result.get("content") or "").strip()
+    default_title = "临时运动" if is_exercise else "餐品打卡"
+    if item_name and not content_text.startswith(f"【{item_name}】"):
+        rich_content = f"【{item_name}】\n{content_text}".strip() if content_text else item_name
     else:
-        rich_content = content_text or meal_name or "餐品打卡"
+        rich_content = content_text or item_name or default_title
 
     payload_dict = {
         "event": "skill_exit",
         "skillId": "zhiqing_import_cloud",
         "userId": qq_id,
         "senderName": sender_name,
-        "lastUserMessage": "导入知轻",
+        "lastUserMessage": "导入运动" if is_exercise else "导入知轻",
         "lastAssistantMessage": candidate_text,
+        "kind": final_kind,
         "slot": resolved_slot,
         "content": rich_content,
         "calories": ai_result.get("calories", 0),
-        "protein": ai_result.get("protein", 0),
-        "carbs": ai_result.get("carbs", 0),
-        "fat": ai_result.get("fat", 0),
+        "protein": 0 if is_exercise else ai_result.get("protein", 0),
+        "carbs": 0 if is_exercise else ai_result.get("carbs", 0),
+        "fat": 0 if is_exercise else ai_result.get("fat", 0),
         "items": ai_result.get("items", []),
     }
     if ai_result.get("detail"):
@@ -479,7 +581,8 @@ def handle_sync(qq_id, args, sender_name, cmd=""):
             data = json.loads(resp.read().decode("utf-8"))
             if data.get("success"):
                 entry = data.get("entry") or {}
-                content_text = entry.get("content") or payload_dict.get("content") or "餐品打卡"
+                entry_kind = entry.get("kind") or final_kind
+                content_text = entry.get("content") or payload_dict.get("content") or default_title
                 final_slot = entry.get("slot") or resolved_slot
                 cal = entry.get("calories") if entry.get("calories") is not None else payload_dict.get("calories", 0)
                 p = entry.get("protein") if entry.get("protein") is not None else payload_dict.get("protein", 0)
@@ -487,29 +590,44 @@ def handle_sync(qq_id, args, sender_name, cmd=""):
                 c = entry.get("carbs") if entry.get("carbs") is not None else payload_dict.get("carbs", 0)
                 items = entry.get("items") or payload_dict.get("items") or []
 
-                slot_cn_names = {
-                    "breakfast": "早餐",
-                    "lunch": "午餐",
-                    "dinner": "晚餐",
-                    "snack": "加餐"
-                }
-                slot_title = slot_cn_names.get(final_slot, "餐品")
-                first_line = content_text.splitlines()[0] if content_text else "餐品打卡"
-                lines = [
-                    f"🎉 成功导入知轻【{slot_title}】！",
-                    f"{first_line}",
-                    f"🔥 总热量：{cal} kcal",
-                    f"🥩 蛋白质：{p}g | 🧈 脂肪：{f}g | 🍚 碳水：{c}g"
-                ]
-                if items:
-                    lines.append("🥗 归档食材清单：")
-                    for it in items:
-                        p_str = f" ({it.get('portion')})" if it.get('portion') else ""
-                        c_str = f" {it.get('calories')} kcal" if it.get('calories') else ""
-                        lines.append(f"  • {it.get('name')}{p_str}{c_str}")
+                first_line = content_text.splitlines()[0] if content_text else default_title
+                if entry_kind == "exercise":
+                    lines = [
+                        "🎉 成功导入知轻【运动消耗 · 临时练】！",
+                        f"{first_line}",
+                        f"🔥 消耗热量：-{cal} kcal"
+                    ]
+                    if items:
+                        lines.append("🏃 运动项目拆解：")
+                        for it in items:
+                            p_str = f" ({it.get('portion')})" if it.get('portion') else ""
+                            c_str = f" -{it.get('calories')} kcal" if it.get('calories') else ""
+                            lines.append(f"  • {it.get('name')}{p_str}{c_str}")
+                    lines.append("📝 运动时长与消耗明细已完整保留。")
+                    lines.append("📱 打开新版知轻 App 首页（或下拉刷新），即可自动同步计入今日消耗✨")
+                else:
+                    slot_cn_names = {
+                        "breakfast": "早餐",
+                        "lunch": "午餐",
+                        "dinner": "晚餐",
+                        "snack": "加餐"
+                    }
+                    slot_title = slot_cn_names.get(final_slot, "餐品")
+                    lines = [
+                        f"🎉 成功导入知轻【{slot_title}】！",
+                        f"{first_line}",
+                        f"🔥 总热量：{cal} kcal",
+                        f"🥩 蛋白质：{p}g | 🧈 脂肪：{f}g | 🍚 碳水：{c}g"
+                    ]
+                    if items:
+                        lines.append("🥗 归档食材清单：")
+                        for it in items:
+                            p_str = f" ({it.get('portion')})" if it.get('portion') else ""
+                            c_str = f" {it.get('calories')} kcal" if it.get('calories') else ""
+                            lines.append(f"  • {it.get('name')}{p_str}{c_str}")
+                    lines.append("📝 做法与食材明细已完整保留。")
+                    lines.append("📱 打开手机知轻 App 首页（或下拉刷新），即可自动同步入账✨")
 
-                lines.append("📝 做法与食材明细已完整保留。")
-                lines.append("📱 打开手机知轻 App 首页（或下拉刷新），即可自动同步入账✨")
                 active_skill = os.environ.get("QQMATRIX_ACTIVE_SKILL", "").strip()
                 if active_skill == "meal_calorie_estimator":
                     lines.append("🍃 已自动为您结束本次饮食估算模式。")
@@ -545,11 +663,16 @@ def main():
 
     bind_commands = ["bind", "绑定"]
     sync_commands = [
-        "sync", "导入", "导入知轻", "同步知轻", "记入知轻", "导入云端", "同步到知轻", "导入知青", "同步知青", "记入知青",
+        "sync", "导入", "记入", "同步",
+        "导入知轻", "同步知轻", "记入知轻", "导入云端", "同步到知轻", "导入知青", "同步知青", "记入知青",
         "导入早餐", "记入早餐", "同步早餐",
         "导入午餐", "记入午餐", "同步午餐", "导入中饭", "记入中饭",
         "导入晚餐", "记入晚餐", "同步晚餐", "导入晚饭", "记入晚饭",
-        "导入加餐", "记入加餐", "同步加餐"
+        "导入加餐", "记入加餐", "同步加餐",
+        "exercise", "burn",
+        "导入运动", "记入运动", "同步运动",
+        "导入消耗", "记入消耗", "同步消耗",
+        "导入运动消耗", "记入运动消耗", "同步运动消耗"
     ]
     invite_commands = ["invite", "邀请码", "生成邀请码", "创建邀请码"]
 

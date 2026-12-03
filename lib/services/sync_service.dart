@@ -5,6 +5,7 @@ import 'dart:math';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import '../models/onboarding.dart';
 import '../models/records.dart';
 import '../models/settings.dart';
 import '../providers/onboarding_provider.dart';
@@ -13,6 +14,7 @@ import '../providers/preset_provider.dart';
 import '../providers/record_provider.dart';
 import '../providers/settings_provider.dart';
 import '../providers/usage_provider.dart';
+import '../utils/calorie_utils.dart';
 import 'ai_service.dart';
 import 'backup_service.dart';
 import 'storage_service.dart';
@@ -48,6 +50,14 @@ class SyncService extends ChangeNotifier {
       receiveTimeout: const Duration(seconds: 10),
     ),
   );
+
+  @visibleForTesting
+  HttpClientAdapter get httpClientAdapterForTest => _dio.httpClientAdapter;
+
+  @visibleForTesting
+  set httpClientAdapterForTest(HttpClientAdapter adapter) {
+    _dio.httpClientAdapter = adapter;
+  }
 
   String? _token;
   String? _username;
@@ -394,6 +404,7 @@ class SyncService extends ChangeNotifier {
   Future<int> syncInboxToLocal(
     RecordProvider recordProvider, {
     AiConfig? aiConfig,
+    UserProfile? userProfile,
     void Function(Map<String, dynamic>)? onUsage,
     bool ackOnServer = true,
   }) {
@@ -407,6 +418,7 @@ class SyncService extends ChangeNotifier {
     final future = _doSyncInboxToLocal(
       recordProvider,
       aiConfig: aiConfig,
+      userProfile: userProfile,
       onUsage: onUsage,
       ackOnServer: ackOnServer,
     );
@@ -419,6 +431,7 @@ class SyncService extends ChangeNotifier {
   Future<int> _doSyncInboxToLocal(
     RecordProvider recordProvider, {
     AiConfig? aiConfig,
+    UserProfile? userProfile,
     void Function(Map<String, dynamic>)? onUsage,
     bool ackOnServer = true,
   }) async {
@@ -440,12 +453,16 @@ class SyncService extends ChangeNotifier {
         final item = Map<String, dynamic>.from(raw);
         final id = item['id'] as String;
         final date = item['date'] as String;
-        String content = item['content'] as String? ?? '餐品打卡';
-        int calories = item['calories'] as int? ?? 0;
-        int? protein = item['protein'] as int?;
-        int? carbs = item['carbs'] as int?;
-        int? fat = item['fat'] as int?;
-        final slot = item['slot'] as String? ?? 'lunch';
+        final rawKind = (item['kind'] as String? ?? '').toLowerCase().trim();
+        final kind = rawKind == 'exercise' ? 'exercise' : 'meal';
+        final isExercise = kind == 'exercise';
+
+        String content = item['content'] as String? ?? (isExercise ? '临时运动' : '餐品打卡');
+        int calories = (item['calories'] as num?)?.round() ?? 0;
+        int? protein = isExercise ? null : (item['protein'] as num?)?.round();
+        int? carbs = isExercise ? null : (item['carbs'] as num?)?.round();
+        int? fat = isExercise ? null : (item['fat'] as num?)?.round();
+        final slot = isExercise ? '' : (item['slot'] as String? ?? 'lunch');
         final detail = item['detail'] as String?;
 
         // 1. 本地信箱 ID 幂等去重检查：仅在正式消费模式启用
@@ -454,15 +471,21 @@ class SyncService extends ChangeNotifier {
           continue;
         }
 
-        // 2. 本地记录内容与热量双重兜底去重：若当天已有完全相同的 QQ 机器人录入记录，跳过重复添加
         final existingEntries = recordProvider.store.dayEntries[date] ?? [];
-        final firstLine = content.split('\n').first.trim();
-        final isDuplicated = existingEntries.any((e) =>
-            (e.source == 'qq_bot' || (e.isPlan && e.detached && e.note.contains('QQ机器人'))) &&
-            e.slot == slot &&
-            e.calories == calories &&
-            (e.content == content || (firstLine.isNotEmpty && e.content.contains(firstLine))));
-        if (isDuplicated) {
+        bool matchesExisting(String checkContent, int checkCalories) {
+          final firstLine = checkContent.split('\n').first.trim();
+          return existingEntries.any((e) {
+            final isQqSynced = e.source == 'qq_bot' || (e.isPlan && e.detached && e.note.contains('QQ机器人'));
+            if (!isQqSynced || e.kind != kind) return false;
+            if (!isExercise && e.slot != slot) return false;
+            return e.calories == checkCalories &&
+                (e.content == checkContent || (firstLine.isNotEmpty && e.content.contains(firstLine)));
+          });
+        }
+
+        // 2. 前置快速去重：若服务端已给出完整标题与热量且命中本地已存在记录，跳过后续 AI/文本兜底
+        final hasResolvedMeta = calories > 0 && content != '餐品打卡' && content != '临时运动' && !content.endsWith('打卡');
+        if (hasResolvedMeta && matchesExisting(content, calories)) {
           if (ackOnServer) {
             _processedInboxIds.add(id);
             ackIds.add(id);
@@ -478,7 +501,7 @@ class SyncService extends ChangeNotifier {
               .toList();
         }
 
-        // 若云端信箱尚未解析出明细食材 (breakdownItems 为空) 且手机端配置了 AI 服务，在客户端套用提示词进行容灾转换
+        // 若云端信箱尚未解析出明细项 (breakdownItems 为空) 且手机端配置了 AI 服务，在客户端套用提示词进行容灾转换
         final bool needClientAiParse = (breakdownItems == null || breakdownItems.isEmpty || calories <= 0) &&
             aiConfig != null &&
             AiService.instance.hasConfig(aiConfig) &&
@@ -487,24 +510,49 @@ class SyncService extends ChangeNotifier {
 
         if (needClientAiParse) {
           try {
-            final aiRes = await AiService.instance.queryCalorie(
-              aiConfig,
-              detail,
-              onUsage: onUsage,
-            );
-            final aiCal = aiRes['calories'] as int? ?? 0;
-            if (aiCal != 0) {
-              calories = aiCal;
-              protein = aiRes['protein'] as int? ?? protein;
-              carbs = aiRes['carbs'] as int? ?? carbs;
-              fat = aiRes['fat'] as int? ?? fat;
-              final aiName = aiRes['name'] as String?;
-              if (aiName != null && aiName.isNotEmpty && aiName != '食物') {
-                content = aiName;
+            if (isExercise) {
+              final wd = weightForDate(recordProvider.store, date);
+              final aiRes = await AiService.instance.estimateBurn(
+                aiConfig,
+                detail,
+                weight: wd ?? userProfile?.weight,
+                gender: (userProfile?.complete ?? false) ? userProfile!.gender : null,
+                age: (userProfile?.complete ?? false) ? userProfile!.age : null,
+                height: (userProfile?.complete ?? false) ? userProfile!.height : null,
+                onUsage: onUsage,
+              );
+              final aiCal = aiRes['calories'] as int? ?? 0;
+              if (aiCal > 0) {
+                calories = aiCal;
+                final aiName = aiRes['name'] as String?;
+                if (aiName != null && aiName.isNotEmpty && aiName != '运动') {
+                  content = aiName;
+                }
+                final aiItems = aiRes['items'] as List<FoodBreakdownItem>?;
+                if (aiItems != null && aiItems.isNotEmpty) {
+                  breakdownItems = aiItems;
+                }
               }
-              final aiItems = aiRes['items'] as List<FoodBreakdownItem>?;
-              if (aiItems != null && aiItems.isNotEmpty) {
-                breakdownItems = aiItems;
+            } else {
+              final aiRes = await AiService.instance.queryCalorie(
+                aiConfig,
+                detail,
+                onUsage: onUsage,
+              );
+              final aiCal = aiRes['calories'] as int? ?? 0;
+              if (aiCal != 0) {
+                calories = aiCal;
+                protein = aiRes['protein'] as int? ?? protein;
+                carbs = aiRes['carbs'] as int? ?? carbs;
+                fat = aiRes['fat'] as int? ?? fat;
+                final aiName = aiRes['name'] as String?;
+                if (aiName != null && aiName.isNotEmpty && aiName != '食物') {
+                  content = aiName;
+                }
+                final aiItems = aiRes['items'] as List<FoodBreakdownItem>?;
+                if (aiItems != null && aiItems.isNotEmpty) {
+                  breakdownItems = aiItems;
+                }
               }
             }
           } catch (e) {
@@ -520,8 +568,9 @@ class SyncService extends ChangeNotifier {
           }
         }
 
-        // 统一宏量营养素双重兜底：若服务端返回宏量为 0 但 detail 文本中有总结数据，在客户端进行正则提取
-        if ((protein == null || protein == 0) &&
+        // 统一宏量营养素双重兜底（仅饮食条目适用）
+        if (!isExercise &&
+            (protein == null || protein == 0) &&
             (carbs == null || carbs == 0) &&
             (fat == null || fat == 0) &&
             detail != null &&
@@ -539,8 +588,8 @@ class SyncService extends ChangeNotifier {
           calories = breakdownItems.fold<int>(0, (sum, it) => sum + it.calories);
         }
 
-        // 若标题依然是通用打卡且有具体菜品项，提炼所有食材名称作为兜底标题（绝不粗暴缩略为“等几项”）
-        if ((content == '餐品打卡' || content.endsWith('打卡')) &&
+        // 若标题依然是通用占位词且有具体明细项，提炼所有明细名称作为兜底标题
+        if ((content == '餐品打卡' || content == '临时运动' || content.endsWith('打卡')) &&
             breakdownItems != null &&
             breakdownItems.isNotEmpty) {
           final names = breakdownItems.map((e) => e.name).where((n) => n.isNotEmpty).join('、');
@@ -549,19 +598,39 @@ class SyncService extends ChangeNotifier {
           }
         }
 
-        // 调用本地 RecordProvider 原生录入/核销替换并自动打卡
-        await recordProvider.importExternalMealEntry(
-          date,
-          slot: slot,
-          content: content,
-          calories: calories,
-          protein: protein,
-          carbs: carbs,
-          fat: fat,
-          detail: detail,
-          items: breakdownItems,
-          source: 'qq_bot',
-        );
+        // 3. 解析兜底后的最终幂等去重检查（防止原始热量/标题为占位符的条目在预览模式下重复入库）
+        if (matchesExisting(content, calories)) {
+          if (ackOnServer) {
+            _processedInboxIds.add(id);
+            ackIds.add(id);
+          }
+          continue;
+        }
+
+        // 调用本地 RecordProvider 原生录入（运动一律新增为临时练；饮食按餐次核销/加餐）
+        if (isExercise) {
+          await recordProvider.importExternalExerciseEntry(
+            date,
+            content: content,
+            calories: calories,
+            detail: detail,
+            items: breakdownItems,
+            source: 'qq_bot',
+          );
+        } else {
+          await recordProvider.importExternalMealEntry(
+            date,
+            slot: slot,
+            content: content,
+            calories: calories,
+            protein: protein,
+            carbs: carbs,
+            fat: fat,
+            detail: detail,
+            items: breakdownItems,
+            source: 'qq_bot',
+          );
+        }
 
         if (ackOnServer) {
           _processedInboxIds.add(id);

@@ -2,14 +2,14 @@ export default async function updateRoutes(fastify, options) {
   // 提供最新版本信息查询 (作为私有仓库或国内网络不佳时的更新中继)
   fastify.get('/api/v1/app/latest', async (request, reply) => {
     return {
-      version: '1.5.3',
-      title: '知轻 v1.5.3 - QQ 机器人多餐次导入与计划自动核销打卡',
-      notes: '1. QQ 机器人多餐次识别与透传：支持显式早/中/晚/加餐指令、AI 语义判定与本地时间兜底三级决策\n2. 计划正餐自动核销打卡：导入正餐自动替换同餐次计划卡片，保留原计划名称参照并自动标记完成\n3. 同餐次二次追加合并：多段录入同一餐次时智能累加热量与宏量营养素、拼接明细食材，不重复生成卡片\n4. 日历完成度与连续打卡保障：核销条目完整参与打卡任务统计，连续打卡天数（Streak）正常递增\n5. 服务端与客户端幂等去重加固：修复接口 slot 覆盖问题，兼容核销后状态判定，杜绝弱网重入',
-      publishedAt: '2026-11-19',
-      apkUrl: 'https://github.com/MrcolorH/plan-maker-manager-flutter/releases/download/v1.5.3/zhiqing-v1.5.3-release.apk',
-      apkName: 'zhiqing-v1.5.3-release.apk',
-      apkSize: 23797307,
-      htmlUrl: 'https://github.com/MrcolorH/plan-maker-manager-flutter/releases/tag/v1.5.3'
+      version: '1.6.1',
+      title: '知轻 v1.6.1 - QQ 机器人运动消耗导入与云端双通道同步',
+      notes: '1. QQ 机器人支持运动消耗导入：新增【导入运动 / 记入运动 / 同步运动】等指令，支持「导入运动 慢跑30分钟」直接估算入库或引用历史估算消息同步，通用【导入知轻】也可自动识别饮食与运动\n2. 运动消耗按「临时练」自动入账：App 拉取云端收件箱时按 kind 分流，运动条目一律新增为临时练并自动计入今日消耗与热量缺口\n3. 服务端与客户端协同加固：pending_entries 新增 kind 字段兼容老数据，补充运动文本拆解解析器与解析后幂等去重保护',
+      publishedAt: '2026-12-03',
+      apkUrl: 'https://github.com/MrcolorH/plan-maker-manager-flutter/releases/download/v1.6.1/app-arm64-v8a-release.apk',
+      apkName: 'app-arm64-v8a-release.apk',
+      apkSize: 23863304,
+      htmlUrl: 'https://github.com/MrcolorH/plan-maker-manager-flutter/releases/tag/v1.6.1'
     };
   });
 }

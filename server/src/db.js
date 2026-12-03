@@ -49,6 +49,7 @@ export function initDatabase() {
       id            TEXT PRIMARY KEY,
       user_id       INTEGER NOT NULL REFERENCES users(id),
       date          TEXT NOT NULL,
+      kind          TEXT NOT NULL DEFAULT 'meal',
       slot          TEXT NOT NULL,
       content       TEXT NOT NULL,
       calories      INTEGER NOT NULL,
@@ -121,6 +122,11 @@ function ensureSyncColumns() {
   }
   if (!snapCols.has('version')) {
     db.exec('ALTER TABLE sync_snapshots ADD COLUMN version INTEGER NOT NULL DEFAULT 1');
+  }
+
+  const pendingCols = new Set(db.prepare('PRAGMA table_info(pending_entries)').all().map((c) => c.name));
+  if (!pendingCols.has('kind')) {
+    db.exec("ALTER TABLE pending_entries ADD COLUMN kind TEXT NOT NULL DEFAULT 'meal'");
   }
 }
 

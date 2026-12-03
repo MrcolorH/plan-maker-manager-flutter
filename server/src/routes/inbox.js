@@ -1,12 +1,30 @@
 import { db } from '../db.js';
 import { authenticate } from '../auth.js';
 import crypto from 'node:crypto';
-import { parseMealText } from '../utils/textParser.js';
+import { parseMealText, parseExerciseText } from '../utils/textParser.js';
+
+const VALID_MEAL_SLOTS = ['breakfast', 'lunch', 'dinner', 'snack'];
+const EXERCISE_SKILL_IDS = new Set([
+  'exercise_burn_estimator',
+  'exercise',
+  'workout',
+  'burn_estimator',
+  'zhiqing_import_exercise',
+]);
+const MEAL_SKILL_IDS = new Set([
+  'meal_calorie_estimator',
+  'food',
+  'meal_estimator',
+  'calorie',
+  'zhiqing_import_cloud',
+  'import',
+  'sync',
+]);
 
 export default async function inboxRoutes(fastify, options) {
   // 1. QQ 机器人写入待录入信箱 (仅限 127.0.0.1 访问)
   fastify.post('/internal/inbox/push', async (request, reply) => {
-    const { qqId, date, slot, content, calories, protein, carbs, fat, items, detail } = request.body || {};
+    const { qqId, date, kind, slot, content, calories, protein, carbs, fat, items, detail } = request.body || {};
 
     if (!qqId || !date || !content || calories === undefined) {
       return reply.status(400).send({
@@ -25,32 +43,34 @@ export default async function inboxRoutes(fastify, options) {
       });
     }
 
+    const finalKind = kind === 'exercise' ? 'exercise' : 'meal';
+    const finalSlot = finalKind === 'exercise' ? '' : (slot || 'lunch');
     const entryId = crypto.randomUUID();
     const now = Math.floor(Date.now() / 1000);
     let finalItems = items;
     if ((!finalItems || finalItems.length === 0) && detail) {
-      const parsed = parseMealText(detail);
+      const parsed = finalKind === 'exercise' ? parseExerciseText(detail) : parseMealText(detail);
       if (parsed.items && parsed.items.length > 0) {
         finalItems = parsed.items;
       }
     }
     const itemsJson = finalItems ? JSON.stringify(finalItems) : null;
 
-
     db.prepare(`
       INSERT INTO pending_entries (
-        id, user_id, date, slot, content, calories, protein, carbs, fat, detail, items_json, source, created_at, is_consumed
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'qq_bot', ?, 0)
+        id, user_id, date, kind, slot, content, calories, protein, carbs, fat, detail, items_json, source, created_at, is_consumed
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'qq_bot', ?, 0)
     `).run(
       entryId,
       binding.user_id,
       date,
-      slot || 'lunch',
+      finalKind,
+      finalSlot,
       content,
       calories,
-      protein || 0,
-      carbs || 0,
-      fat || 0,
+      finalKind === 'exercise' ? 0 : (protein || 0),
+      finalKind === 'exercise' ? 0 : (carbs || 0),
+      finalKind === 'exercise' ? 0 : (fat || 0),
       detail || null,
       itemsJson,
       now
@@ -59,6 +79,7 @@ export default async function inboxRoutes(fastify, options) {
     return {
       success: true,
       id: entryId,
+      kind: finalKind,
       userId: binding.user_id,
       message: '已成功存入知轻待录入信箱'
     };
@@ -77,7 +98,8 @@ export default async function inboxRoutes(fastify, options) {
     const entries = rows.map((row) => ({
       id: row.id,
       date: row.date,
-      slot: row.slot,
+      kind: row.kind === 'exercise' ? 'exercise' : 'meal',
+      slot: row.kind === 'exercise' ? '' : row.slot,
       content: row.content,
       calories: row.calories,
       protein: row.protein,
@@ -136,9 +158,9 @@ export default async function inboxRoutes(fastify, options) {
       return reply.status(400).send({ error: { code: 'BAD_REQUEST', message: '非法事件负载' } });
     }
 
-    // 针对饮食热量估算技能进行自动提取 (支持 meal_calorie_estimator, zhiqing_import_cloud 与 food)
-    const validSkills = ['meal_calorie_estimator', 'food', 'meal_estimator', 'calorie', 'zhiqing_import_cloud', 'import', 'sync'];
-    if (skillId && !validSkills.includes(skillId.toLowerCase())) {
+    const normSkillId = skillId ? skillId.toLowerCase() : '';
+    const isAllowedSkill = !normSkillId || MEAL_SKILL_IDS.has(normSkillId) || EXERCISE_SKILL_IDS.has(normSkillId);
+    if (!isAllowedSkill) {
       return { success: true, ignored: true, note: null };
     }
 
@@ -151,9 +173,13 @@ export default async function inboxRoutes(fastify, options) {
       });
     }
 
-    // 从 AI 助手的完整回复长文本中解析或直接使用插件已结构化的餐品数据
+    // 从 AI 助手的完整回复长文本中解析或直接使用插件已结构化的数据
     const text = lastAssistantMessage || '';
-    
+
+    const bodyKind = (request.body.kind || '').toString().toLowerCase().trim();
+    const finalKind = (bodyKind === 'exercise' || EXERCISE_SKILL_IDS.has(normSkillId)) ? 'exercise' : 'meal';
+    const isExercise = finalKind === 'exercise';
+
     // 优先采用调用方 (如 QQ 插件已通过知轻提示词转换好) 的结构化数据
     const bodyContent = request.body.content;
     const bodyCalories = request.body.calories;
@@ -162,24 +188,25 @@ export default async function inboxRoutes(fastify, options) {
     const bodyFat = request.body.fat;
     const bodyItems = request.body.items;
     const bodySlot = request.body.slot;
-    const validSlots = ['breakfast', 'lunch', 'dinner', 'snack'];
+    const bodyDetail = request.body.detail;
 
     let finalContent = bodyContent;
     let finalCalories = bodyCalories;
-    let finalProtein = bodyProtein !== undefined ? bodyProtein : null;
-    let finalCarbs = bodyCarbs !== undefined ? bodyCarbs : null;
-    let finalFat = bodyFat !== undefined ? bodyFat : null;
+    let finalProtein = isExercise ? 0 : (bodyProtein !== undefined ? bodyProtein : null);
+    let finalCarbs = isExercise ? 0 : (bodyCarbs !== undefined ? bodyCarbs : null);
+    let finalFat = isExercise ? 0 : (bodyFat !== undefined ? bodyFat : null);
     let finalItems = bodyItems;
-    let finalSlot = (bodySlot && validSlots.includes(bodySlot)) ? bodySlot : null;
+    let finalSlot = isExercise ? '' : ((bodySlot && VALID_MEAL_SLOTS.includes(bodySlot)) ? bodySlot : null);
 
     let parsed = null;
-    // 若餐次未有效提供，或未完全预先结构化，调用本地文本解析器
-    const needParse = !finalSlot ||
-      (!finalContent || finalCalories === undefined || !finalItems || finalItems.length === 0);
+    // 若缺少核心结构化字段，调用本地文本解析器兜底
+    const needParse = isExercise
+      ? (!finalContent || finalCalories === undefined || !finalItems || finalItems.length === 0)
+      : (!finalSlot || !finalContent || finalCalories === undefined || !finalItems || finalItems.length === 0);
 
     if (needParse) {
-      parsed = parseMealText(text);
-      if (!finalSlot && parsed && parsed.slot && validSlots.includes(parsed.slot)) {
+      parsed = isExercise ? parseExerciseText(text) : parseMealText(text);
+      if (!isExercise && !finalSlot && parsed && parsed.slot && VALID_MEAL_SLOTS.includes(parsed.slot)) {
         finalSlot = parsed.slot;
       }
       if (!finalContent && parsed) {
@@ -188,31 +215,37 @@ export default async function inboxRoutes(fastify, options) {
       if (finalCalories === undefined && parsed) {
         finalCalories = parsed.calories;
       }
-      if ((finalProtein === null || finalProtein === undefined) && parsed) {
-        finalProtein = parsed.protein;
-      }
-      if ((finalCarbs === null || finalCarbs === undefined) && parsed) {
-        finalCarbs = parsed.carbs;
-      }
-      if ((finalFat === null || finalFat === undefined) && parsed) {
-        finalFat = parsed.fat;
+      if (!isExercise) {
+        if ((finalProtein === null || finalProtein === undefined) && parsed) {
+          finalProtein = parsed.protein;
+        }
+        if ((finalCarbs === null || finalCarbs === undefined) && parsed) {
+          finalCarbs = parsed.carbs;
+        }
+        if ((finalFat === null || finalFat === undefined) && parsed) {
+          finalFat = parsed.fat;
+        }
       }
       if ((!finalItems || finalItems.length === 0) && parsed) {
         finalItems = parsed.items;
       }
     }
 
-    if (!finalSlot) finalSlot = 'lunch';
+    if (!isExercise && !finalSlot) finalSlot = 'lunch';
+    if (isExercise) finalSlot = '';
+    if (!finalContent) finalContent = isExercise ? '临时运动' : '餐品打卡';
+    if (finalCalories === undefined || finalCalories === null) finalCalories = 0;
 
-    // 如果 content 中尚未包含食材明细，且具备食材项列表，智能追加食材明细行，确保输入框内容详尽完备
-    if (finalItems && finalItems.length > 0 && finalContent && !finalContent.includes('食材明细')) {
+    // 若 content 中尚未包含明细清单，且具备拆解列表，智能追加明细行，确保详情完整
+    const detailLabel = isExercise ? '运动明细' : '食材明细';
+    if (finalItems && finalItems.length > 0 && finalContent && !finalContent.includes(detailLabel)) {
       const itemStrings = finalItems.map(it => {
         const p = it.portion ? ` (${it.portion})` : '';
         return `${it.name}${p}`;
       });
       // 避免重复追加
       if (!finalContent.includes(finalItems[0].name)) {
-        finalContent = `${finalContent}\n食材明细：${itemStrings.join('、')}`;
+        finalContent = `${finalContent}\n${detailLabel}：${itemStrings.join('、')}`;
       }
     }
 
@@ -226,31 +259,35 @@ export default async function inboxRoutes(fastify, options) {
     const entryId = crypto.randomUUID();
     const now = Math.floor(Date.now() / 1000);
     const itemsJson = (finalItems && finalItems.length > 0) ? JSON.stringify(finalItems) : null;
+    const storedDetail = (typeof bodyDetail === 'string' && bodyDetail.trim()) ? bodyDetail.trim() : text;
 
     db.prepare(`
       INSERT INTO pending_entries (
-        id, user_id, date, slot, content, calories, protein, carbs, fat, detail, items_json, source, created_at, is_consumed
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'qq_bot', ?, 0)
+        id, user_id, date, kind, slot, content, calories, protein, carbs, fat, detail, items_json, source, created_at, is_consumed
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'qq_bot', ?, 0)
     `).run(
       entryId,
       binding.user_id,
       today,
+      finalKind,
       finalSlot,
       finalContent,
       finalCalories,
       finalProtein || 0,
       finalCarbs || 0,
       finalFat || 0,
-      text,
+      storedDetail,
       itemsJson,
       now
     );
 
-    let summaryNote = `已自动存入知轻待录入信箱：【${finalContent}】`;
+    const typePrefix = isExercise ? '（运动消耗）' : '';
+    const calLabel = isExercise ? '消耗' : '总热量';
+    let summaryNote = `已自动存入知轻待录入信箱${typePrefix}：【${finalContent}】`;
     if (finalItems && finalItems.length > 0) {
-      summaryNote += `包含 ${finalItems.length} 项，总热量 ${finalCalories} kcal ✨`;
+      summaryNote += `包含 ${finalItems.length} 项，${calLabel} ${finalCalories} kcal ✨`;
     } else {
-      summaryNote += `${finalCalories} kcal ✨`;
+      summaryNote += `${calLabel} ${finalCalories} kcal ✨`;
     }
 
     return {
@@ -258,12 +295,14 @@ export default async function inboxRoutes(fastify, options) {
       note: summaryNote,
       entry: {
         id: entryId,
+        kind: finalKind,
         slot: finalSlot,
         content: finalContent,
         calories: finalCalories,
         protein: finalProtein || 0,
         carbs: finalCarbs || 0,
         fat: finalFat || 0,
+        detail: storedDetail,
         items: finalItems || []
       }
     };
