@@ -92,10 +92,22 @@ export default async function inboxRoutes(fastify, options) {
     return { entries };
   });
 
-  // 3. 手机端确认条目已入库消费 (受 JWT 保护，仅能确认属于自己的条目)
+  // 3. 手机端确认条目已入库消费 (受 JWT 保护，仅允许当前主设备正式消费)
   fastify.post('/api/v1/inbox/ack', { preHandler: authenticate }, async (request, reply) => {
     const userId = request.user.id;
-    const { ids } = request.body || {};
+    const { ids, deviceId } = request.body || {};
+
+    const user = db.prepare('SELECT primary_device_id, primary_device_name FROM users WHERE id = ?').get(userId);
+    if (user?.primary_device_id && user.primary_device_id !== deviceId) {
+      return reply.status(409).send({
+        error: {
+          code: 'PRIMARY_CHANGED',
+          message: `仅主设备【${user.primary_device_name || '主设备'}】可正式确认消费收件箱`,
+          primaryDeviceId: user.primary_device_id,
+          primaryDeviceName: user.primary_device_name || null,
+        }
+      });
+    }
 
     if (!Array.isArray(ids) || ids.length === 0) {
       return { success: true, count: 0 };

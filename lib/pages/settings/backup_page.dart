@@ -18,6 +18,7 @@ import '../../services/auto_backup_service.dart';
 import '../../services/backup_service.dart';
 import '../../services/storage_service.dart';
 import '../../theme/app_theme.dart';
+import '../../widgets/readonly_sync_banner.dart';
 
 class BackupPage extends StatefulWidget {
   final String? mode; // 'export' | 'import' | null
@@ -150,6 +151,7 @@ class _BackupPageState extends State<BackupPage> {
 
   /// 增量合并：计划/记录合并，不触碰设置/引导/用量
   Future<void> _mergeImport() async {
+    if (!guardWritable(context, actionName: '增量合并导入')) return;
     final data = _parsed!;
     final planP = context.read<PlanProvider>();
     final recordP = context.read<RecordProvider>();
@@ -186,6 +188,7 @@ class _BackupPageState extends State<BackupPage> {
 
   /// 覆盖导入：全量替换（含 AI 配置），强确认
   Future<void> _replaceImport() async {
+    if (!guardWritable(context, actionName: '覆盖导入')) return;
     final data = _parsed!;
     final planP = context.read<PlanProvider>();
     final recordP = context.read<RecordProvider>();
@@ -249,6 +252,7 @@ class _BackupPageState extends State<BackupPage> {
   }
 
   void _confirmClearAll() {
+    if (!guardWritable(context, actionName: '清空全部数据')) return;
     showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(

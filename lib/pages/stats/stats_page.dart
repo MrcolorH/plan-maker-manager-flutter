@@ -26,6 +26,7 @@ import '../../utils/plan_utils.dart';
 import '../../widgets/ai_config_sheet.dart';
 import '../../widgets/exercise_breakdown_table.dart';
 import '../../widgets/meal_card.dart';
+import '../../widgets/readonly_sync_banner.dart';
 import '../today/daily_verify_page.dart';
 import 'weekly_report_page.dart';
 
@@ -81,6 +82,7 @@ class _StatsPageState extends State<StatsPage> {
           padding: const EdgeInsets.only(bottom: 96),
           children: [
             const AppPageTitle(),
+            const ReadonlySyncBanner(),
             _streakCard(streak, totalDays),
             // 三张图表各自隔离重绘：打卡引起的重建不会互相传播
             RepaintBoundary(child: _weekCard(context, week)),
@@ -1247,6 +1249,7 @@ class _DayDetailSheetState extends State<DayDetailSheet> {
                         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
                       ),
                       onPressed: () async {
+                        if (!guardWritable(context, actionName: '历史补录')) return;
                         final presetProv = context.read<PresetProvider>();
                         Navigator.pop(ctx);
                         final displayName = portion == 1.0 ? p.name : '${p.name} (${portion.toStringAsFixed(1)}份)';
@@ -1541,6 +1544,7 @@ class _RecordSheetState extends State<_RecordSheet> {
       ));
       return;
     }
+    if (!guardWritable(context, actionName: '历史补录')) return;
     final isPreset = _selectedPreset != null;
     final isAi = _aiUsed || (_breakdownItems != null && _breakdownItems!.isNotEmpty) || _aiDetail != null;
     final records = context.read<RecordProvider>();

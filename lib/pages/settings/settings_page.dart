@@ -15,9 +15,11 @@ import '../../providers/record_provider.dart';
 import '../../providers/settings_provider.dart';
 import '../../providers/theme_provider.dart';
 import '../../services/app_update_service.dart';
+import '../../services/sync_service.dart';
 import '../../theme/app_theme.dart';
 import '../../utils/calorie_utils.dart';
 import '../../utils/date_utils.dart';
+import '../../widgets/readonly_sync_banner.dart';
 import '../../widgets/update_dialog.dart';
 import '../guide/guide_page.dart';
 import '../onboarding/onboarding_page.dart';
@@ -42,6 +44,7 @@ class SettingsPage extends StatelessWidget {
           padding: const EdgeInsets.only(bottom: 96),
           children: [
             const AppPageTitle(),
+            const ReadonlySyncBanner(),
             const _GroupLabel('个性化与外观'),
             _Row(
               '主题与壁纸',
@@ -56,7 +59,11 @@ class SettingsPage extends StatelessWidget {
               profileSummary: _profileSummary(profile),
               onTap: () => _openCalorieDialog(context),
             ),
-            _Row('体重记录', _weightSummary(records), onTap: () => _openWeightDialog(context)),
+            _Row(
+              SyncService().isReadonlyReplica ? '🔒 体重记录' : '体重记录',
+              _weightSummary(records),
+              onTap: () => _openWeightDialog(context),
+            ),
             const _GroupLabel('AI 服务'),
             _Row(
                 'AI 服务',
@@ -156,6 +163,7 @@ class SettingsPage extends StatelessWidget {
   }
 
   void _openWeightDialog(BuildContext context) {
+    if (!guardWritable(context, actionName: '记录体重')) return;
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -167,6 +175,7 @@ class SettingsPage extends StatelessWidget {
   }
 
   void _openCalorieDialog(BuildContext context) {
+    if (!guardWritable(context, actionName: '修改热量目标')) return;
     final sp = context.read<SettingsProvider>();
     final profile = context.read<OnboardingProvider>().state.profile;
     showModalBottomSheet<void>(

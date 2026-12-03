@@ -1,9 +1,9 @@
-import 'dart:convert';
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:jianfei_dazi/models/records.dart';
 import 'package:jianfei_dazi/providers/record_provider.dart';
 import 'package:jianfei_dazi/services/storage_service.dart';
 import 'package:jianfei_dazi/services/sync_service.dart';
+import 'package:jianfei_dazi/widgets/readonly_sync_banner.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
@@ -67,6 +67,85 @@ void main() {
       final checkRecords = recordProvider.store.checkRecords[testDate];
       expect(checkRecords, isNotNull);
       expect(checkRecords!.containsKey('temp:${entries.first.id}'), isTrue);
+    });
+
+    test('设备 ID 持久化与主从角色状态流转', () async {
+      final sync = SyncService();
+      await sync.init();
+      expect(sync.deviceId.isNotEmpty, isTrue);
+      final firstId = sync.deviceId;
+
+      await sync.init();
+      expect(sync.deviceId, equals(firstId));
+
+      // 模拟已登录且降级为只读从设备
+      SharedPreferences.setMockInitialValues({
+        'cloud_sync_token': 'mock-jwt',
+        'cloud_sync_username': 'colorh',
+        'cloud_sync_device_id': firstId,
+      });
+      await sync.init();
+      await sync.updateRoleState(
+        isPrimary: false,
+        primaryDeviceId: 'other-device',
+        primaryDeviceName: 'Xiaomi 14',
+        localVersion: 12,
+        initialAligned: true,
+      );
+
+      expect(sync.isLoggedIn, isTrue);
+      expect(sync.isReadonlyReplica, isTrue);
+      expect(sync.canWriteLocalData, isFalse);
+      expect(sync.localVersion, equals(12));
+
+      // 退出登录应重置角色并保留 deviceId
+      await sync.logout();
+      expect(sync.isLoggedIn, isFalse);
+      expect(sync.isReadonlyReplica, isFalse);
+      expect(sync.canWriteLocalData, isTrue);
+      expect(sync.deviceId, equals(firstId));
+    });
+
+    testWidgets('只读横幅显示与 guardWritable 写拦截提示', (tester) async {
+      final sync = SyncService();
+      SharedPreferences.setMockInitialValues({
+        'cloud_sync_token': 'mock-jwt',
+        'cloud_sync_username': 'colorh',
+        'cloud_sync_is_primary': false,
+        'cloud_sync_primary_device_id': 'other-dev',
+        'cloud_sync_primary_device_name': 'Xiaomi 14',
+      });
+      await sync.init();
+
+      bool? writeResult;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Column(
+              children: [
+                const ReadonlySyncBanner(),
+                Builder(
+                  builder: (ctx) => ElevatedButton(
+                    onPressed: () {
+                      writeResult = guardWritable(ctx, actionName: '打卡');
+                    },
+                    child: const Text('打卡'),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+
+      expect(find.textContaining('只读浏览 · 同步自 Xiaomi 14'), findsOneWidget);
+
+      await tester.tap(find.text('打卡'));
+      await tester.pump();
+      expect(writeResult, isFalse);
+      expect(find.textContaining('只读设备不可「打卡」'), findsOneWidget);
+
+      await sync.logout();
     });
   });
 }

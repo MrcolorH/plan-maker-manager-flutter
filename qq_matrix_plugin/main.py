@@ -4,9 +4,11 @@ import sys
 import json
 import re
 import time
+import shutil
 import subprocess
 import urllib.request
 import urllib.error
+import urllib.parse
 
 SERVER_BASE = "http://127.0.0.1:3000"
 
@@ -127,8 +129,24 @@ def _resolve_meal_slot(cmd="", args="", ai_slot=None, candidate_text="", user_ra
     else:                          # 21:00 ~ 04:59
         return "snack"
 
+def _is_ignored_user_desc(text):
+    if not text:
+        return True
+    s = text.strip()
+    if not s:
+        return True
+    if s.startswith('/') or s.startswith('[CQ:') or s == '[图片]':
+        return True
+    if s in ['确认', '好的', '退出', '导入知轻', '导入知青', '同步知轻']:
+        return True
+    return False
+
 def get_last_user_message(qq_id):
-    """从 QQMatrix 运行日志中检索用户最近发送的一条真实餐品做法或食物描述"""
+    """优先使用 QQMatrix 传入的会话级完整用户输入；兜底从运行日志检索"""
+    session_last = os.environ.get("QQMATRIX_LAST_USER_TEXT", "").strip()
+    if session_last and not _is_ignored_user_desc(session_last):
+        return session_last
+
     if not qq_id:
         return ""
     log_path = os.path.expanduser("~/.qqmatrix/logs/app.log")
@@ -137,12 +155,11 @@ def get_last_user_message(qq_id):
     try:
         with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
             lines = f.readlines()
-        for line in reversed(lines[-200:]):
+        for line in reversed(lines[-1000:]):
             m = re.search(r'收到来自 .*?\(' + re.escape(str(qq_id)) + r'\) 的私聊:\s*(.+)', line)
             if m:
                 text = m.group(1).strip()
-                # 过滤掉指令类、纯确认或引用回复消息
-                if text.startswith('/') or text.startswith('[CQ:reply') or text in ['确认', '好的', '退出', '导入知轻', '导入知青', '同步知轻']:
+                if _is_ignored_user_desc(text):
                     continue
                 return text
     except Exception:
@@ -189,9 +206,10 @@ def convert_via_ai(text, user_raw=""):
     user_ctx = f"\n用户原始输入/做菜描述：{user_raw}" if user_raw else ""
     full_prompt = f"{ZHIQING_AI_PROMPT}\n\n待转换的餐品描述与估算回复：{user_ctx}\n{text.strip()}"
 
-    # 1. 优先调用本地 AI 网关 (QQMatrix Gemini Sidecar / OpenAI 兼容接口，响应仅需 3~6 秒)
+    # 1. 优先调用本地 AI 网关 (QQMatrix Gemini Sidecar / OpenAI 兼容接口，响应仅需 3~9 秒)
     api_url = "http://127.0.0.1:8080/v1/chat/completions"
     api_model = "gemini-4-hydrogen"
+    api_key = ""
     config_path = os.path.expanduser("~/.qqmatrix/config.json")
     if os.path.exists(config_path):
         try:
@@ -199,41 +217,62 @@ def convert_via_ai(text, user_raw=""):
                 cfg = json.load(f)
                 base = cfg.get("apiBaseUrl", "").rstrip("/")
                 if base:
-                    api_url = f"{base}/chat/completions"
+                    api_url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
                 api_model = cfg.get("apiModel") or api_model
+                api_key = (cfg.get("apiKey") or "").strip()
         except Exception:
             pass
 
-    try:
-        req_data = {
-            "model": api_model,
-            "user": "zhiqing_sync",
-            "messages": [{"role": "user", "content": full_prompt}],
-            "temperature": 0.2
-        }
-        req = urllib.request.Request(
-            api_url,
-            data=json.dumps(req_data).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST"
-        )
-        with urllib.request.urlopen(req, timeout=25) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            choices = data.get("choices", [])
-            if choices:
-                out = choices[0].get("message", {}).get("content", "")
-                m = re.search(r'\{[\s\S]*\}', out)
-                if m:
-                    obj = json.loads(m.group(0))
-                    if isinstance(obj, dict) and "calories" in obj:
-                        return obj
-    except Exception:
-        pass
+    # 若目标是本地伴生网关，先用 1 秒快速探测可用性与登录凭据状态，不可用则直接走 CLI 兜底，避免空等超时
+    can_try_api = True
+    parsed_url = urllib.parse.urlparse(api_url)
+    if parsed_url.hostname in ("127.0.0.1", "localhost"):
+        health_url = f"{parsed_url.scheme}://{parsed_url.netloc}/health"
+        try:
+            with urllib.request.urlopen(health_url, timeout=1.0) as hr:
+                if hr.getcode() == 200:
+                    hdata = json.loads(hr.read().decode("utf-8"))
+                    if "cookie_valid" in hdata and not hdata.get("cookie_valid"):
+                        can_try_api = False
+                else:
+                    can_try_api = False
+        except Exception:
+            can_try_api = False
+
+    if can_try_api:
+        try:
+            req_data = {
+                "model": api_model,
+                "user": f"zhiqing_sync_{int(time.time() * 1000)}_{os.getpid()}",
+                "messages": [{"role": "user", "content": full_prompt}],
+                "temperature": 0.2
+            }
+            headers = {"Content-Type": "application/json"}
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
+            req = urllib.request.Request(
+                api_url,
+                data=json.dumps(req_data).encode("utf-8"),
+                headers=headers,
+                method="POST"
+            )
+            with urllib.request.urlopen(req, timeout=22) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                choices = data.get("choices", [])
+                if choices:
+                    out = choices[0].get("message", {}).get("content", "")
+                    m = re.search(r'\{[\s\S]*\}', out)
+                    if m:
+                        obj = json.loads(m.group(0))
+                        if isinstance(obj, dict) and "calories" in obj:
+                            return obj
+        except Exception:
+            pass
 
     # 2. 回退调用 agy CLI
-    agy_path = "/Users/colorh/.local/bin/agy"
     home_dir = os.path.expanduser("~")
-    if os.path.exists(agy_path):
+    agy_path = shutil.which("agy") or os.path.join(home_dir, ".local", "bin", "agy")
+    if agy_path and os.path.exists(agy_path):
         env = os.environ.copy()
         env["HOME"] = home_dir
         try:
@@ -242,7 +281,7 @@ def convert_via_ai(text, user_raw=""):
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=30
+                timeout=35
             )
             if res.returncode == 0 and res.stdout:
                 out = res.stdout.strip()
@@ -374,16 +413,25 @@ def handle_sync(qq_id, args, sender_name, cmd=""):
     # 1. 显式引用回复的消息 (QQMATRIX_QUOTED_TEXT)
     # 2. 会话历史中助手的上一条消息 (QQMATRIX_PRECEDING_TEXT)
     # 3. 命令行参数 (args)
-    quoted = os.environ.get("QQMATRIX_QUOTED_TEXT", "").strip()
+    quoted_raw = os.environ.get("QQMATRIX_QUOTED_TEXT", "").strip()
     preceding = os.environ.get("QQMATRIX_PRECEDING_TEXT", "").strip()
+    reply_id = os.environ.get("QQMATRIX_REPLY_ID", "").strip()
+
+    # 剥离 CQ 码以识别是否包含可读文本（若用户引用了纯图片或拉取失败，禁止静默回退到上一顿记录）
+    quoted = re.sub(r'\[CQ:[^\]]+\]', '', quoted_raw).strip() if quoted_raw else ""
+    if (reply_id or "[CQ:reply" in args) and not quoted:
+        print("⚠️ 未能读取到您引用的有效文字内容（可能引用的是纯图片或已过期消息），已取消本次导入以防误录上一顿记录。请长按引用机器人发出的热量估算文字消息再回复【导入知轻】，或直接复制文本发送。")
+        return
+
     candidate_text = quoted or preceding or args
 
     if not candidate_text:
         print("💡 请长按引用某条包含餐品热量的消息并回复【导入知轻】，或在刚估算完热量后直接发送【导入知轻】即可同步至云端！")
         return
 
-    # 1. 检索用户最近输入的一条真实菜品与做法描述 (如："两个番茄两个鸡蛋5g油炒...")
-    user_raw_desc = get_last_user_message(qq_id)
+    # 1. 仅在非引用回复（紧接当前对话导入）时，才从日志补充用户最近一条做法描述；
+    #    若为引用回复历史消息，严禁抓取最新日志，以免将最近一餐的描述混入历史记录！
+    user_raw_desc = "" if quoted else get_last_user_message(qq_id)
 
     # 2. 套用知轻专业提示词交由 AI 完成高精度结构化转换
     ai_result = convert_via_ai(candidate_text, user_raw=user_raw_desc)
@@ -462,7 +510,12 @@ def handle_sync(qq_id, args, sender_name, cmd=""):
 
                 lines.append("📝 做法与食材明细已完整保留。")
                 lines.append("📱 打开手机知轻 App 首页（或下拉刷新），即可自动同步入账✨")
+                active_skill = os.environ.get("QQMATRIX_ACTIVE_SKILL", "").strip()
+                if active_skill == "meal_calorie_estimator":
+                    lines.append("🍃 已自动为您结束本次饮食估算模式。")
                 print("\n".join(lines))
+                if active_skill == "meal_calorie_estimator":
+                    print(f"__QQMATRIX_ACTION__:detach_skill:{active_skill}")
             else:
                 note = data.get("note", "导入失败")
                 print(f"{note}\n👉 请在知轻 App [设置 -> 云端同步] 点击【绑定 QQ 快捷录入】获取 6 位数字码，并在本窗口发送：/bind <绑定码>")

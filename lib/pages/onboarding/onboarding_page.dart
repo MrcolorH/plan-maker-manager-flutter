@@ -18,6 +18,7 @@ import '../../services/ai_service.dart';
 import '../../theme/app_theme.dart';
 import '../../utils/plan_utils.dart';
 import '../../widgets/ai_config_sheet.dart';
+import '../settings/cloud_sync_page.dart';
 
 class OnboardingPage extends StatefulWidget {
   const OnboardingPage({super.key});
@@ -444,6 +445,26 @@ class _OnboardingPageState extends State<OnboardingPage> {
             style: TextStyle(fontSize: 14, color: AppColors.textSub, height: 1.6)),
         const SizedBox(height: 20),
         const Text('开始前先了解一下你：', style: TextStyle(fontSize: 13, color: AppColors.textSub)),
+        const SizedBox(height: 16),
+        OutlinedButton.icon(
+          onPressed: () async {
+            final ok = await Navigator.of(context).push<bool>(
+              AppRoutes.fade<bool>(const CloudSyncPage(fromOnboarding: true)),
+            );
+            if (ok == true && mounted) {
+              await context.read<OnboardingProvider>().finishOnboarding();
+              if (mounted) Navigator.of(context).popUntil((r) => r.isFirst);
+            }
+          },
+          icon: const Icon(Icons.cloud_sync_outlined, size: 18),
+          label: const Text('已有云端账号？直接登录同步'),
+          style: OutlinedButton.styleFrom(
+            foregroundColor: AppColors.primary,
+            side: BorderSide(color: AppColors.primary.withValues(alpha: 0.45)),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+            padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
+          ),
+        ),
       ],
     );
   }

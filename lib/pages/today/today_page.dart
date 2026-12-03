@@ -21,6 +21,7 @@ import '../../providers/record_provider.dart';
 import '../../providers/settings_provider.dart';
 import '../../providers/usage_provider.dart';
 import '../../services/ai_service.dart';
+import '../../services/cloud_auto_sync_service.dart';
 import '../../services/sync_service.dart';
 import '../../theme/app_theme.dart';
 import '../../utils/calorie_utils.dart';
@@ -34,6 +35,7 @@ import '../../widgets/exercise_card.dart';
 import '../../widgets/food_breakdown_table.dart';
 import '../../widgets/meal_card.dart';
 import '../../widgets/meal_recommendation_sheet.dart';
+import '../../widgets/readonly_sync_banner.dart';
 import '../food/food_add_page.dart';
 import '../food/food_nutrition_scan_page.dart';
 import '../item/item_detail_page.dart';
@@ -89,18 +91,24 @@ class TodayPage extends StatelessWidget {
           }
         },
         onCheck: e.content.isNotEmpty
-            ? () => context.read<RecordProvider>().toggleEntryCheck(
-                  today,
-                  e,
-                  plan: context.read<PlanProvider>().plan,
-                )
+            ? () {
+                if (!guardWritable(context, actionName: '打卡')) return;
+                context.read<RecordProvider>().toggleEntryCheck(
+                      today,
+                      e,
+                      plan: context.read<PlanProvider>().plan,
+                    );
+              }
             : null,
         onAdjust: () => _openEditDialog(context, e),
         onDelete: e.isPlan
             ? null
-            : () => _confirmDelete(context, () {
-                context.read<RecordProvider>().removeDayEntry(today, e.id);
-              }, '删除这条${e.slot == 'snack' ? '加餐' : (kTypeCn[e.slot] ?? '餐食')}记录？'),
+            : () {
+                if (!guardWritable(context, actionName: '删除记录')) return;
+                _confirmDelete(context, () {
+                  context.read<RecordProvider>().removeDayEntry(today, e.id);
+                }, '删除这条${e.slot == 'snack' ? '加餐' : (kTypeCn[e.slot] ?? '餐食')}记录？');
+              },
         onConvertToPlan: (!e.isPlan && e.content.isNotEmpty)
             ? () => _openConvertToPlan(context, e)
             : null,
@@ -127,18 +135,24 @@ class TodayPage extends StatelessWidget {
           }
         },
         onCheck: e.isPlan
-            ? () => context.read<RecordProvider>().toggleEntryCheck(
-                  today,
-                  e,
-                  plan: context.read<PlanProvider>().plan,
-                )
+            ? () {
+                if (!guardWritable(context, actionName: '运动打卡')) return;
+                context.read<RecordProvider>().toggleEntryCheck(
+                      today,
+                      e,
+                      plan: context.read<PlanProvider>().plan,
+                    );
+              }
             : null,
         onAdjust: () => _openEditDialog(context, e),
         onDelete: e.isPlan
             ? null
-            : () => _confirmDelete(context, () {
-                context.read<RecordProvider>().removeDayEntry(today, e.id);
-              }, '删除这条临时运动？'),
+            : () {
+                if (!guardWritable(context, actionName: '删除运动')) return;
+                _confirmDelete(context, () {
+                  context.read<RecordProvider>().removeDayEntry(today, e.id);
+                }, '删除这条临时运动？');
+              },
       ));
     }
 
@@ -151,11 +165,7 @@ class TodayPage extends StatelessWidget {
         onRefresh: () async {
           context.read<AppProvider>().refreshToday();
           context.read<RecordProvider>().cleanDuplicates(today);
-          await SyncService().syncInboxToLocal(
-            context.read<RecordProvider>(),
-            aiConfig: context.read<SettingsProvider>().settings.ai,
-            onUsage: context.read<UsageProvider>().addUsage,
-          );
+          await CloudAutoSyncService.instance.syncNow(showFeedback: true);
         },
         child: ListView(
           physics: const AlwaysScrollableScrollPhysics(),
@@ -163,6 +173,7 @@ class TodayPage extends StatelessWidget {
           children: [
             // 顶部居中标题
             const AppPageTitle(),
+            const ReadonlySyncBanner(),
             // 顶栏：日期 + 完成度 + 看板娘点缀
             Padding(
               padding: const EdgeInsets.fromLTRB(18, 4, 18, 4),
@@ -241,24 +252,32 @@ class TodayPage extends StatelessWidget {
             Row(
               children: [
                 Expanded(
-                  child: DashedAddButton(
-                    '＋ 今日加餐',
-                    onTap: () {
-                      Navigator.of(context).push(
-                        AppRoutes.fade<void>(const FoodAddPage()),
-                      );
-                    },
+                  child: Opacity(
+                    opacity: SyncService().isReadonlyReplica ? 0.55 : 1.0,
+                    child: DashedAddButton(
+                      SyncService().isReadonlyReplica ? '🔒 ＋ 今日加餐' : '＋ 今日加餐',
+                      onTap: () {
+                        if (!guardWritable(context, actionName: '新增今日加餐')) return;
+                        Navigator.of(context).push(
+                          AppRoutes.fade<void>(const FoodAddPage()),
+                        );
+                      },
+                    ),
                   ),
                 ),
                 const SizedBox(width: 8),
                 Expanded(
-                  child: DashedAddButton(
-                    '📸 拍成分表换算',
-                    onTap: () {
-                      Navigator.of(context).push(
-                        AppRoutes.fade<void>(const FoodNutritionScanPage(initialSlot: 'snack')),
-                      );
-                    },
+                  child: Opacity(
+                    opacity: SyncService().isReadonlyReplica ? 0.55 : 1.0,
+                    child: DashedAddButton(
+                      SyncService().isReadonlyReplica ? '🔒 拍成分表换算' : '📸 拍成分表换算',
+                      onTap: () {
+                        if (!guardWritable(context, actionName: '拍成分表换算')) return;
+                        Navigator.of(context).push(
+                          AppRoutes.fade<void>(const FoodNutritionScanPage(initialSlot: 'snack')),
+                        );
+                      },
+                    ),
                   ),
                 ),
               ],
@@ -275,9 +294,15 @@ class TodayPage extends StatelessWidget {
               )
             else
               ...exRows,
-            DashedAddButton('＋ 今日运动', onTap: () {
-              _openExerciseDialog(context);
-            }),
+            Opacity(
+              opacity: SyncService().isReadonlyReplica ? 0.55 : 1.0,
+              child: DashedAddButton(
+                SyncService().isReadonlyReplica ? '🔒 ＋ 今日运动' : '＋ 今日运动',
+                onTap: () {
+                  _openExerciseDialog(context);
+                },
+              ),
+            ),
           ],
         ),
       ),
@@ -316,6 +341,7 @@ class TodayPage extends StatelessWidget {
   }
 
   void _openDailyVerify(BuildContext context) {
+    if (!guardWritable(context, actionName: '今日校验纠偏')) return;
     Navigator.of(context).push(AppRoutes.fade<void>(
       DailyVerifyPage(date: todayStr()),
     ));
@@ -367,6 +393,7 @@ class TodayPage extends StatelessWidget {
 
   /// 「编辑这一餐/这一次运动」弹窗（餐食与运动同构；对应 F11 三字段：内容/热量/备注）
   void _openEditDialog(BuildContext context, DayEntry entry) {
+    if (!guardWritable(context, actionName: '编辑条目')) return;
     final today = todayStr();
     final records = context.read<RecordProvider>();
     final plan = context.read<PlanProvider>().plan;
@@ -388,6 +415,7 @@ class TodayPage extends StatelessWidget {
 
   /// 「设为日常计划」弹窗
   void _openConvertToPlan(BuildContext context, DayEntry entry) {
+    if (!guardWritable(context, actionName: '转为日常计划')) return;
     final today = todayStr();
     showModalBottomSheet<void>(
       context: context,
@@ -405,6 +433,7 @@ class TodayPage extends StatelessWidget {
 
   /// 临时运动录入弹窗
   void _openExerciseDialog(BuildContext context) {
+    if (!guardWritable(context, actionName: '新增今日运动')) return;
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,

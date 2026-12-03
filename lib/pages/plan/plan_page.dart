@@ -7,9 +7,11 @@ import 'package:provider/provider.dart';
 
 import '../../models/plan_data.dart';
 import '../../providers/plan_provider.dart';
+import '../../services/sync_service.dart';
 import '../../theme/app_theme.dart';
 import '../../utils/date_utils.dart';
 import '../../widgets/meal_card.dart';
+import '../../widgets/readonly_sync_banner.dart';
 import '../import/import_page.dart';
 import '../item/item_detail_page.dart';
 
@@ -64,6 +66,7 @@ class _PlanPageState extends State<PlanPage> {
         child: Column(
           children: [
             const AppPageTitle(),
+            const ReadonlySyncBanner(),
             Expanded(child: _body(context, plan)),
           ],
         ),
@@ -79,7 +82,13 @@ class _PlanPageState extends State<PlanPage> {
           const EmptyState(icon: '📋', text: '还没有计划', subText: '导入或创建计划后，这里会展示全部条目'),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 40),
-            child: PrimaryButton('＋ 导入计划', onPressed: () => _openImport(context)),
+            child: Opacity(
+              opacity: SyncService().isReadonlyReplica ? 0.55 : 1.0,
+              child: PrimaryButton(
+                SyncService().isReadonlyReplica ? '🔒 ＋ 导入计划' : '＋ 导入计划',
+                onPressed: () => _openImport(context),
+              ),
+            ),
           ),
         ],
       );
@@ -144,10 +153,13 @@ class _PlanPageState extends State<PlanPage> {
               else
                 ...plan.exercises.map((e) => _exerciseRow(context, plan, e)),
               const SizedBox(height: 8),
-              DashedAddButton(
-                '＋ 导入计划',
-                margin: const EdgeInsets.symmetric(horizontal: 16),
-                onTap: () => _openImport(context),
+              Opacity(
+                opacity: SyncService().isReadonlyReplica ? 0.55 : 1.0,
+                child: DashedAddButton(
+                  SyncService().isReadonlyReplica ? '🔒 ＋ 导入计划' : '＋ 导入计划',
+                  margin: const EdgeInsets.symmetric(horizontal: 16),
+                  onTap: () => _openImport(context),
+                ),
               ),
             ],
           ),
@@ -270,10 +282,13 @@ class _PlanPageState extends State<PlanPage> {
       name: m.name,
       selected: selected,
       subRow: sub,
-      onLongPress: () => setState(() {
-        _selectMode = true;
-        _selected.add(m.id);
-      }),
+      onLongPress: () {
+        if (!guardWritable(context, actionName: '删除计划')) return;
+        setState(() {
+          _selectMode = true;
+          _selected.add(m.id);
+        });
+      },
     );
   }
 
@@ -308,10 +323,13 @@ class _PlanPageState extends State<PlanPage> {
       name: e.name,
       selected: selected,
       subRow: sub,
-      onLongPress: () => setState(() {
-        _selectMode = true;
-        _selected.add(e.id);
-      }),
+      onLongPress: () {
+        if (!guardWritable(context, actionName: '删除计划')) return;
+        setState(() {
+          _selectMode = true;
+          _selected.add(e.id);
+        });
+      },
     );
   }
 
@@ -321,6 +339,7 @@ class _PlanPageState extends State<PlanPage> {
   }
 
   void _openImport(BuildContext context) {
+    if (!guardWritable(context, actionName: '导入计划')) return;
     Navigator.of(context).push(
       AppRoutes.fade<void>(const ImportPage()),
     );

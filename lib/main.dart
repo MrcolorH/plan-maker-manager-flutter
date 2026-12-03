@@ -15,6 +15,7 @@ import 'providers/settings_provider.dart';
 import 'providers/theme_provider.dart';
 import 'providers/usage_provider.dart';
 import 'services/auto_backup_service.dart';
+import 'services/cloud_auto_sync_service.dart';
 import 'services/storage_service.dart';
 import 'services/sync_service.dart';
 import 'theme/app_theme.dart';
@@ -44,6 +45,7 @@ class _JianfeiDaziAppState extends State<JianfeiDaziApp> with WidgetsBindingObse
   late final PresetProvider presetProvider;
   late final ThemeProvider themeProvider;
   late final AutoBackupService autoBackup;
+  final GlobalKey<ScaffoldMessengerState> _messengerKey = GlobalKey<ScaffoldMessengerState>();
 
   @override
   void initState() {
@@ -71,13 +73,24 @@ class _JianfeiDaziAppState extends State<JianfeiDaziApp> with WidgetsBindingObse
       usage: usageProvider,
     )..attach();
 
-    // 启动后静默尝试拉取云端待录入收件箱 (来自 QQ 机器人等，支持套用知轻 AI 提示词智能转换)
+    // 云端「一主多从」自动同步调度器
+    CloudAutoSyncService.instance.attach(
+      plan: planProvider,
+      record: recordProvider,
+      settings: settingsProvider,
+      onboarding: onboardingProvider,
+      usage: usageProvider,
+      preset: presetProvider,
+      onToast: (msg) {
+        _messengerKey.currentState
+          ?..hideCurrentSnackBar()
+          ..showSnackBar(SnackBar(content: Text(msg), duration: const Duration(seconds: 3)));
+      },
+    );
+
+    // 启动后静默同步（主设备拉收件箱并上传，从设备拉快照并叠加预览收件箱）
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      SyncService().syncInboxToLocal(
-        recordProvider,
-        aiConfig: settingsProvider.settings.ai,
-        onUsage: usageProvider.addUsage,
-      );
+      CloudAutoSyncService.instance.syncNow();
     });
   }
 
@@ -90,11 +103,7 @@ class _JianfeiDaziAppState extends State<JianfeiDaziApp> with WidgetsBindingObse
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      SyncService().syncInboxToLocal(
-        recordProvider,
-        aiConfig: settingsProvider.settings.ai,
-        onUsage: usageProvider.addUsage,
-      );
+      CloudAutoSyncService.instance.syncNow();
     }
   }
 
@@ -115,6 +124,7 @@ class _JianfeiDaziAppState extends State<JianfeiDaziApp> with WidgetsBindingObse
         builder: (context, themeP, _) {
           return MaterialApp(
             title: '知轻',
+            scaffoldMessengerKey: _messengerKey,
             debugShowCheckedModeBanner: false,
             theme: AppTheme.createTheme(themeP.currentTheme),
             home: const MainShell(),

@@ -10,7 +10,7 @@ if (!fs.existsSync(dataDir)) {
   fs.mkdirSync(dataDir, { recursive: true });
 }
 
-const dbPath = path.join(dataDir, 'zhiqing.db');
+const dbPath = process.env.DB_PATH || path.join(dataDir, 'zhiqing.db');
 export const db = new Database(dbPath);
 
 // 启用 WAL 模式提高并发读写性能
@@ -81,6 +81,9 @@ export function initDatabase() {
     );
   `);
 
+  // 幂等补齐「一主多从」多设备同步所需扩展字段
+  ensureSyncColumns();
+
   // 如果没有邀请码，自动生成一个初始管理员邀请码方便首次注册
   const count = db.prepare('SELECT count(*) as count FROM invite_codes WHERE is_used = 0').get().count;
   if (count === 0) {
@@ -94,6 +97,31 @@ export function initDatabase() {
 
   // 历史快照安全清洗：确保数据库中存留的任何历史版本快照中的 API Key 均脱敏为空
   cleanseHistoricalSnapshotApiKeys();
+}
+
+/// 幂等补齐 users 与 sync_snapshots 的主从设备同步字段
+function ensureSyncColumns() {
+  const userCols = new Set(db.prepare('PRAGMA table_info(users)').all().map((c) => c.name));
+  if (!userCols.has('primary_device_id')) {
+    db.exec('ALTER TABLE users ADD COLUMN primary_device_id TEXT');
+  }
+  if (!userCols.has('primary_device_name')) {
+    db.exec('ALTER TABLE users ADD COLUMN primary_device_name TEXT');
+  }
+  if (!userCols.has('primary_epoch')) {
+    db.exec('ALTER TABLE users ADD COLUMN primary_epoch INTEGER DEFAULT 0');
+  }
+  if (!userCols.has('primary_claimed_at')) {
+    db.exec('ALTER TABLE users ADD COLUMN primary_claimed_at INTEGER');
+  }
+
+  const snapCols = new Set(db.prepare('PRAGMA table_info(sync_snapshots)').all().map((c) => c.name));
+  if (!snapCols.has('device_id')) {
+    db.exec('ALTER TABLE sync_snapshots ADD COLUMN device_id TEXT');
+  }
+  if (!snapCols.has('version')) {
+    db.exec('ALTER TABLE sync_snapshots ADD COLUMN version INTEGER NOT NULL DEFAULT 1');
+  }
 }
 
 /// 快照 payload 安全脱敏清洗（递归剔除所有 API Key、Secret 等凭据敏感信息）

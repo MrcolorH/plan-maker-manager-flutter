@@ -1,15 +1,25 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/records.dart';
 import '../models/settings.dart';
+import '../providers/onboarding_provider.dart';
+import '../providers/plan_provider.dart';
+import '../providers/preset_provider.dart';
 import '../providers/record_provider.dart';
+import '../providers/settings_provider.dart';
+import '../providers/usage_provider.dart';
 import 'ai_service.dart';
+import 'backup_service.dart';
+import 'storage_service.dart';
 
 
-/// 云端账号与收件箱同步服务 (单例)
-class SyncService {
+/// 云端账号与收件箱同步服务 (单例，支持一主多从角色状态通知)
+class SyncService extends ChangeNotifier {
   static final SyncService _instance = SyncService._internal();
   factory SyncService() => _instance;
   SyncService._internal();
@@ -19,6 +29,15 @@ class SyncService {
   static const String _keyUsername = 'cloud_sync_username';
   static const String _keyLastSyncAt = 'cloud_sync_last_at';
   static const String _keyProcessedInboxIds = 'cloud_sync_processed_inbox_ids';
+  static const String _keyDeviceId = 'cloud_sync_device_id';
+  static const String _keyDeviceName = 'cloud_sync_device_name';
+  static const String _keyIsPrimary = 'cloud_sync_is_primary';
+  static const String _keyPrimaryDeviceId = 'cloud_sync_primary_device_id';
+  static const String _keyPrimaryDeviceName = 'cloud_sync_primary_device_name';
+  static const String _keyPrimaryEpoch = 'cloud_sync_primary_epoch';
+  static const String _keyLocalVersion = 'cloud_sync_local_version';
+  static const String _keyInitialAligned = 'cloud_sync_initial_aligned';
+  static const String _keyDirty = 'cloud_sync_dirty';
 
   // 默认指向正式域名 (待解析生效后即连)，开发期可切换为本地 http://10.0.2.2:3000 或内网IP
   static const String defaultServerUrl = 'https://api.zhiqing.fun';
@@ -36,6 +55,16 @@ class SyncService {
   int _lastSyncAt = 0;
   String? lastSyncError;
 
+  String _deviceId = '';
+  String _deviceName = '知轻手机客户端';
+  bool _isPrimary = true;
+  String? _primaryDeviceId;
+  String? _primaryDeviceName;
+  int _primaryEpoch = 0;
+  int _localVersion = 0;
+  bool _initialAligned = false;
+  bool _dirty = false;
+
   // 客户端已消费信箱 ID 集合 (内存 + 本地持久化，实现强幂等防重)
   final Set<String> _processedInboxIds = {};
 
@@ -47,16 +76,123 @@ class SyncService {
   String get serverUrl => _serverUrl;
   int get lastSyncAt => _lastSyncAt;
 
+  String get deviceId => _deviceId;
+  String get deviceName => _deviceName;
+  bool get isPrimary => _isPrimary;
+  bool get isReadonlyReplica => isLoggedIn && !_isPrimary;
+  bool get canWriteLocalData => !isLoggedIn || _isPrimary;
+  String? get primaryDeviceId => _primaryDeviceId;
+  String? get primaryDeviceName => _primaryDeviceName;
+  int get primaryEpoch => _primaryEpoch;
+  int get localVersion => _localVersion;
+  bool get initialAligned => _initialAligned;
+  bool get hasDirtyChanges => _dirty;
+
   Future<void> init() async {
     final prefs = await SharedPreferences.getInstance();
     _serverUrl = prefs.getString(_keyServerUrl) ?? defaultServerUrl;
     _token = prefs.getString(_keyToken);
     _username = prefs.getString(_keyUsername);
     _lastSyncAt = prefs.getInt(_keyLastSyncAt) ?? 0;
+
+    var savedDeviceId = prefs.getString(_keyDeviceId);
+    if (savedDeviceId == null || savedDeviceId.trim().isEmpty) {
+      savedDeviceId = _generateUuidV4();
+      await prefs.setString(_keyDeviceId, savedDeviceId);
+    }
+    _deviceId = savedDeviceId;
+
+    var savedDeviceName = prefs.getString(_keyDeviceName);
+    if (savedDeviceName == null || savedDeviceName.trim().isEmpty) {
+      savedDeviceName = _defaultDeviceName();
+      await prefs.setString(_keyDeviceName, savedDeviceName);
+    }
+    _deviceName = savedDeviceName;
+
+    _isPrimary = prefs.getBool(_keyIsPrimary) ?? true;
+    _primaryDeviceId = prefs.getString(_keyPrimaryDeviceId);
+    _primaryDeviceName = prefs.getString(_keyPrimaryDeviceName);
+    _primaryEpoch = prefs.getInt(_keyPrimaryEpoch) ?? 0;
+    _localVersion = prefs.getInt(_keyLocalVersion) ?? 0;
+    _initialAligned = prefs.getBool(_keyInitialAligned) ?? false;
+    _dirty = prefs.getBool(_keyDirty) ?? false;
+
+    _processedInboxIds.clear();
     final savedIds = prefs.getStringList(_keyProcessedInboxIds);
     if (savedIds != null) {
       _processedInboxIds.addAll(savedIds);
     }
+    notifyListeners();
+  }
+
+  static String _generateUuidV4() {
+    final rnd = Random.secure();
+    final bytes = List<int>.generate(16, (_) => rnd.nextInt(256));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    String hex(int b) => b.toRadixString(16).padLeft(2, '0');
+    final b = bytes.map(hex).toList();
+    return '${b[0]}${b[1]}${b[2]}${b[3]}-${b[4]}${b[5]}-${b[6]}${b[7]}-${b[8]}${b[9]}-${b[10]}${b[11]}${b[12]}${b[13]}${b[14]}${b[15]}';
+  }
+
+  static String _defaultDeviceName() {
+    try {
+      if (Platform.isAndroid) return 'Android 手机';
+      if (Platform.isIOS) return 'iPhone / iPad';
+      if (Platform.isMacOS) return 'Mac 客户端';
+      if (Platform.isWindows) return 'Windows 客户端';
+    } catch (_) {}
+    return '知轻客户端';
+  }
+
+  Future<void> setDeviceName(String name) async {
+    final clean = name.trim();
+    if (clean.isEmpty) return;
+    _deviceName = clean;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_keyDeviceName, clean);
+    notifyListeners();
+  }
+
+  Future<void> updateRoleState({
+    bool? isPrimary,
+    String? primaryDeviceId,
+    String? primaryDeviceName,
+    int? primaryEpoch,
+    int? localVersion,
+    bool? initialAligned,
+    bool? dirty,
+  }) async {
+    final prefs = await SharedPreferences.getInstance();
+    if (isPrimary != null) {
+      _isPrimary = isPrimary;
+      await prefs.setBool(_keyIsPrimary, isPrimary);
+    }
+    if (primaryDeviceId != null) {
+      _primaryDeviceId = primaryDeviceId;
+      await prefs.setString(_keyPrimaryDeviceId, primaryDeviceId);
+    }
+    if (primaryDeviceName != null) {
+      _primaryDeviceName = primaryDeviceName;
+      await prefs.setString(_keyPrimaryDeviceName, primaryDeviceName);
+    }
+    if (primaryEpoch != null) {
+      _primaryEpoch = primaryEpoch;
+      await prefs.setInt(_keyPrimaryEpoch, primaryEpoch);
+    }
+    if (localVersion != null) {
+      _localVersion = localVersion;
+      await prefs.setInt(_keyLocalVersion, localVersion);
+    }
+    if (initialAligned != null) {
+      _initialAligned = initialAligned;
+      await prefs.setBool(_keyInitialAligned, initialAligned);
+    }
+    if (dirty != null) {
+      _dirty = dirty;
+      await prefs.setBool(_keyDirty, dirty);
+    }
+    notifyListeners();
   }
 
   Future<void> _saveProcessedInboxIds() async {
@@ -152,9 +288,82 @@ class SyncService {
   Future<void> logout() async {
     _token = null;
     _username = null;
+    _isPrimary = true;
+    _primaryDeviceId = null;
+    _primaryDeviceName = null;
+    _primaryEpoch = 0;
+    _localVersion = 0;
+    _initialAligned = false;
+    _dirty = false;
+    _processedInboxIds.clear();
+
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(_keyToken);
     await prefs.remove(_keyUsername);
+    await prefs.remove(_keyIsPrimary);
+    await prefs.remove(_keyPrimaryDeviceId);
+    await prefs.remove(_keyPrimaryDeviceName);
+    await prefs.remove(_keyPrimaryEpoch);
+    await prefs.remove(_keyLocalVersion);
+    await prefs.remove(_keyInitialAligned);
+    await prefs.remove(_keyDirty);
+    await prefs.remove(_keyProcessedInboxIds);
+    notifyListeners();
+  }
+
+  /// 轻量级探测云端同步状态（不拉取大 payload）
+  Future<Map<String, dynamic>> fetchSyncStatus() async {
+    if (!isLoggedIn) return {'success': false, 'message': '请先登录云端账号'};
+    try {
+      final res = await _dio.get(
+        '$_serverUrl/api/v1/sync/status',
+        options: _authOptions(),
+      );
+      if (res.statusCode == 200 && res.data is Map) {
+        final data = Map<String, dynamic>.from(res.data as Map);
+        return {'success': true, ...data};
+      }
+      return {'success': false, 'message': '获取云端状态失败'};
+    } on DioException catch (e) {
+      if (e.response?.statusCode == 401) await logout();
+      return _handleDioError(e);
+    } catch (e) {
+      return {'success': false, 'message': '探测状态异常: $e'};
+    }
+  }
+
+  /// 声明 / 切换本机为主设备
+  Future<Map<String, dynamic>> claimPrimary({int? expectedVersion}) async {
+    if (!isLoggedIn) return {'success': false, 'message': '请先登录云端账号'};
+    try {
+      final res = await _dio.post(
+        '$_serverUrl/api/v1/sync/claim-primary',
+        data: {
+          'deviceId': _deviceId,
+          'deviceName': _deviceName,
+          if (expectedVersion != null) 'expectedVersion': expectedVersion,
+        },
+        options: _authOptions(),
+      );
+      if (res.statusCode == 200 && res.data is Map) {
+        final data = Map<String, dynamic>.from(res.data as Map);
+        await updateRoleState(
+          isPrimary: true,
+          primaryDeviceId: data['primaryDeviceId'] as String? ?? _deviceId,
+          primaryDeviceName: data['primaryDeviceName'] as String? ?? _deviceName,
+          primaryEpoch: (data['primaryEpoch'] as num?)?.toInt() ?? _primaryEpoch,
+          localVersion: (data['snapshotVersion'] as num?)?.toInt() ?? _localVersion,
+          initialAligned: true,
+        );
+        return {'success': true, ...data};
+      }
+      return {'success': false, 'message': '切换主设备失败'};
+    } on DioException catch (e) {
+      if (e.response?.statusCode == 401) await logout();
+      return _handleDioError(e);
+    } catch (e) {
+      return {'success': false, 'message': '切换主设备异常: $e'};
+    }
   }
 
   /// 获取 6 位 QQ 绑定配对码 (5分钟有效)
@@ -181,11 +390,12 @@ class SyncService {
   }
 
   /// 拉取收件箱并自动注入本地打卡事实源 (核心无感同步方法)
-  /// 支持可选传入知轻 [aiConfig]，套用知轻原汁原味的中国营养学会专业提示词 (kCalorieSys) 请 AI 进行结构化语义转换录入
+  /// [ackOnServer]：主设备为 true（正式消费并通知服务端）；只读从设备为 false（仅本地临时叠加预览）
   Future<int> syncInboxToLocal(
     RecordProvider recordProvider, {
     AiConfig? aiConfig,
     void Function(Map<String, dynamic>)? onUsage,
+    bool ackOnServer = true,
   }) {
     if (!isLoggedIn) return Future.value(0);
 
@@ -198,6 +408,7 @@ class SyncService {
       recordProvider,
       aiConfig: aiConfig,
       onUsage: onUsage,
+      ackOnServer: ackOnServer,
     );
     _activeSyncFuture = future;
     return future.whenComplete(() {
@@ -209,6 +420,7 @@ class SyncService {
     RecordProvider recordProvider, {
     AiConfig? aiConfig,
     void Function(Map<String, dynamic>)? onUsage,
+    bool ackOnServer = true,
   }) async {
     try {
       final res = await _dio.get(
@@ -236,8 +448,8 @@ class SyncService {
         final slot = item['slot'] as String? ?? 'lunch';
         final detail = item['detail'] as String?;
 
-        // 1. 本地信箱 ID 幂等去重检查：若本地已消费记录过，坚决跳过本地录入
-        if (_processedInboxIds.contains(id)) {
+        // 1. 本地信箱 ID 幂等去重检查：仅在正式消费模式启用
+        if (ackOnServer && _processedInboxIds.contains(id)) {
           ackIds.add(id);
           continue;
         }
@@ -251,8 +463,10 @@ class SyncService {
             e.calories == calories &&
             (e.content == content || (firstLine.isNotEmpty && e.content.contains(firstLine))));
         if (isDuplicated) {
-          _processedInboxIds.add(id);
-          ackIds.add(id);
+          if (ackOnServer) {
+            _processedInboxIds.add(id);
+            ackIds.add(id);
+          }
           continue;
         }
 
@@ -349,22 +563,24 @@ class SyncService {
           source: 'qq_bot',
         );
 
-        _processedInboxIds.add(id);
-        ackIds.add(id);
+        if (ackOnServer) {
+          _processedInboxIds.add(id);
+          ackIds.add(id);
+        }
         newlyAddedCount++;
       }
 
       // 异步持久化已处理 ID 集合
-      if (_processedInboxIds.isNotEmpty) {
+      if (ackOnServer && _processedInboxIds.isNotEmpty) {
         unawaited(_saveProcessedInboxIds());
       }
 
-      // 批量向服务端确认已消费 (后台非阻塞静默发送，解耦下拉刷新等待，极速完成界面收起)
-      if (ackIds.isNotEmpty) {
+      // 批量向服务端确认已消费 (仅主设备执行)
+      if (ackOnServer && ackIds.isNotEmpty) {
         final toAck = List<String>.from(ackIds);
         unawaited(_dio.post(
           '$_serverUrl/api/v1/inbox/ack',
-          data: {'ids': toAck},
+          data: {'ids': toAck, 'deviceId': _deviceId},
           options: _authOptions(),
         ).catchError((e) {
           debugPrint('[SyncService] 后台异步确认消费异常: $e');
@@ -394,11 +610,13 @@ class SyncService {
     }
   }
 
-  /// 上传全量快照备份至云端 (服务端会自动归档历史版本)
+  /// 上传全量快照备份至云端 (带主设备鉴权与版本号乐观锁)
   Future<Map<String, dynamic>> uploadSnapshot({
     required Map<String, dynamic> payload,
     String? deviceName,
     String? reason,
+    int? baseVersion,
+    bool isAutoSync = false,
   }) async {
     if (!isLoggedIn) return {'success': false, 'message': '请先登录云端账号'};
     try {
@@ -406,19 +624,48 @@ class SyncService {
         '$_serverUrl/api/v1/sync/snapshot',
         data: {
           'payload': payload,
-          'deviceName': deviceName ?? '知轻手机客户端',
+          'deviceId': _deviceId,
+          'deviceName': deviceName ?? _deviceName,
           'clientUpdatedAt': DateTime.now().millisecondsSinceEpoch ~/ 1000,
-          'reason': reason ?? 'manual_backup',
+          'reason': reason ?? (isAutoSync ? 'auto_sync' : 'manual_backup'),
+          if (baseVersion != null) 'baseVersion': baseVersion,
+          'isAutoSync': isAutoSync,
         },
         options: _authOptions(),
       );
-      if (res.statusCode == 200) {
-        return {'success': true, 'message': (res.data as Map)['message'] ?? '云端备份成功'};
+      if (res.statusCode == 200 && res.data is Map) {
+        final data = res.data as Map;
+        final newVer = (data['version'] as num?)?.toInt();
+        final serverAt = (data['serverUpdatedAt'] as num?)?.toInt();
+        if (serverAt != null) {
+          _lastSyncAt = serverAt * 1000;
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.setInt(_keyLastSyncAt, _lastSyncAt);
+        }
+        await updateRoleState(
+          localVersion: newVer ?? _localVersion,
+          initialAligned: true,
+          dirty: false,
+        );
+        return {
+          'success': true,
+          'version': newVer,
+          'message': data['message'] ?? '云端备份成功',
+        };
       }
       return {'success': false, 'message': '备份失败'};
     } on DioException catch (e) {
       if (e.response?.statusCode == 401) await logout();
-      return _handleDioError(e);
+      final err = _handleDioError(e);
+      if (err['code'] == 'PRIMARY_CHANGED') {
+        await updateRoleState(
+          isPrimary: false,
+          primaryDeviceId: err['primaryDeviceId'] as String?,
+          primaryDeviceName: err['primaryDeviceName'] as String?,
+          primaryEpoch: (err['primaryEpoch'] as num?)?.toInt(),
+        );
+      }
+      return err;
     } catch (e) {
       return {'success': false, 'message': '备份异常: $e'};
     }
@@ -434,11 +681,27 @@ class SyncService {
       );
       if (res.statusCode == 200 && res.data is Map) {
         final data = res.data as Map;
+        final ver = (data['version'] as num?)?.toInt() ?? _localVersion;
+        final pId = data['primaryDeviceId'] as String?;
+        final pName = data['primaryDeviceName'] as String?;
+        final pEpoch = (data['primaryEpoch'] as num?)?.toInt();
+        await updateRoleState(
+          isPrimary: pId == null ? _isPrimary : (pId == _deviceId),
+          primaryDeviceId: pId,
+          primaryDeviceName: pName,
+          primaryEpoch: pEpoch,
+          localVersion: ver,
+          initialAligned: true,
+          dirty: false,
+        );
         return {
           'success': true,
           'payload': data['payload'],
+          'version': ver,
           'serverUpdatedAt': data['serverUpdatedAt'],
           'deviceName': data['deviceName'],
+          'primaryDeviceId': pId,
+          'primaryDeviceName': pName,
         };
       }
       return {'success': false, 'message': '未获取到云端快照'};
@@ -448,6 +711,44 @@ class SyncService {
     } catch (e) {
       return {'success': false, 'message': '获取快照异常: $e'};
     }
+  }
+
+  /// 将云端快照 payload 安全落地到本地各 Provider（自动保留本机 AI API Key 与主题）
+  Future<({bool ok, String? error})> applySnapshotPayloadToProviders({
+    required dynamic payload,
+    required PlanProvider plan,
+    required RecordProvider record,
+    required SettingsProvider settings,
+    required OnboardingProvider onboarding,
+    required UsageProvider usage,
+    PresetProvider? preset,
+  }) async {
+    final rawText = payload is String ? payload : jsonEncode(payload);
+    final parseRes = BackupService.instance.parseBackupText(rawText);
+    if (!parseRes.ok || parseRes.data == null) {
+      return (ok: false, error: parseRes.error ?? '云端快照解析失败');
+    }
+    final data = parseRes.data!;
+    await plan.replacePlan(data.planData);
+    await record.replaceRecords(BackupLike(
+      checkRecords: data.checkRecords,
+      mealAdjust: data.mealAdjust,
+      tempTasks: data.tempTasks,
+      extraFoods: data.extraFoods,
+      dayEntries: data.dayEntries,
+      weightRecords: data.weightRecords,
+    ));
+    await settings.replaceSettings(data.settings);
+    await onboarding.replaceOnboarding(data.onboardingState);
+    usage.replaceUsage(data.apiUsage);
+    if (data.userPresets.isNotEmpty) {
+      await StorageService.instance.writeMap(StorageService.kUserPresets, data.userPresets);
+    }
+    if (data.userFoods.isNotEmpty) {
+      await StorageService.instance.writeMap(StorageService.kUserFoods, data.userFoods);
+    }
+    preset?.refresh();
+    return (ok: true, error: null);
   }
 
   Options _authOptions() {
@@ -464,13 +765,22 @@ class SyncService {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_keyToken, token);
     await prefs.setString(_keyUsername, username);
+    notifyListeners();
   }
 
   Map<String, dynamic> _handleDioError(DioException e) {
     if (e.response?.data is Map) {
       final errObj = (e.response!.data as Map)['error'];
-      if (errObj is Map && errObj['message'] != null) {
-        return {'success': false, 'message': errObj['message'].toString()};
+      if (errObj is Map) {
+        return {
+          'success': false,
+          if (errObj['code'] != null) 'code': errObj['code'].toString(),
+          if (errObj['message'] != null) 'message': errObj['message'].toString(),
+          if (errObj['primaryDeviceId'] != null) 'primaryDeviceId': errObj['primaryDeviceId'],
+          if (errObj['primaryDeviceName'] != null) 'primaryDeviceName': errObj['primaryDeviceName'],
+          if (errObj['primaryEpoch'] != null) 'primaryEpoch': errObj['primaryEpoch'],
+          if (errObj['snapshotVersion'] != null) 'snapshotVersion': errObj['snapshotVersion'],
+        };
       }
     }
     return {'success': false, 'message': '网络连接失败，请检查服务地址或网络状态'};
