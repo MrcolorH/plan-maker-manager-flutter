@@ -57,10 +57,10 @@ ZHIQING_MEAL_PROMPT = """你是中国营养学会专业营养师。请把用户�
    - 严禁粗暴缩略为“xxxx等几项”！
 2. items 数组包含所有独立食材项（含烹调油、面条、肉类、蔬菜、主食等）及该项热量；
 3. 输出总热量整数（kcal）、蛋白质（g）、碳水化合物（g）、脂肪（g）；
-4. slot 字段：根据用户描述中的餐次时间词（如早/中/晚/下午茶/夜宵）或食物属性（如奶茶/咖啡/小零食/水果等加餐）智能判定为 "breakfast"、"lunch"、"dinner" 或 "snack"。
+4. slot 字段：仅当用户描述或回复文本中【明确出现】餐次时间词（如早餐/早饭/午餐/午饭/中饭/晚餐/晚饭/加餐/零食/下午茶/夜宵）时，才填写对应值 ("breakfast"、"lunch"、"dinner" 或 "snack")；若文本未明确提及餐次，必须返回空字符串 ""，严禁根据食物种类自行猜测！
 
 严格只返回一个标准 JSON 对象，不要输出任何其他文字、解释或 markdown 代码块：
-{"kind":"meal","name":"规范菜名","slot":"breakfast|lunch|dinner|snack","content":"输入框完整详实描述（含菜名、做法步骤与具体食材清单）","calories":总热量整数kcal,"protein":蛋白质整数g,"carbs":碳水整数g,"fat":脂肪整数g,"items":[{"name":"食物名","portion":"重量或份量","calories":该项热量整数}],"detail":"一句话拆解"}"""
+{"kind":"meal","name":"规范菜名","slot":"breakfast|lunch|dinner|snack|","content":"输入框完整详实描述（含菜名、做法步骤与具体食材清单）","calories":总热量整数kcal,"protein":蛋白质整数g,"carbs":碳水整数g,"fat":脂肪整数g,"items":[{"name":"食物名","portion":"重量或份量","calories":该项热量整数}],"detail":"一句话拆解"}"""
 
 # 知轻运动生理学专家标准结构化转换提示词 (运动消耗)
 ZHIQING_EXERCISE_PROMPT = """你是运动消耗估算与运动生理学专家。请把用户输入的运动描述或AI助手的运动消耗估算回复，精准转换为标准的纯 JSON 对象，用于录入到“知轻”健康 App 的临时运动记录中。
@@ -88,8 +88,8 @@ ZHIQING_AUTO_PROMPT = """你是“知轻”健康助手，需要把用户输入�
 
 要求：
 1. 无论哪种类型，都必须剔除 AI 寒暄客套与无关建议，完整保留真实食物/运动细节，严禁缩略为“等几项”。
-2. 若为 "meal"，严格返回：
-{"kind":"meal","name":"规范菜名","slot":"breakfast|lunch|dinner|snack","content":"完整菜品与食材步骤描述","calories":总热量整数kcal,"protein":蛋白质整数g,"carbs":碳水整数g,"fat":脂肪整数g,"items":[{"name":"食物名","portion":"重量或份量","calories":该项热量整数}],"detail":"一句话拆解"}
+2. 若为 "meal"，严格返回（注意 slot 仅在文本明确出现早/午/中/晚/加餐/零食/夜宵/下午茶等餐次词时填写，未明确提及必须留空 ""，严禁自行猜测）：
+{"kind":"meal","name":"规范菜名","slot":"breakfast|lunch|dinner|snack|","content":"完整菜品与食材步骤描述","calories":总热量整数kcal,"protein":蛋白质整数g,"carbs":碳水整数g,"fat":脂肪整数g,"items":[{"name":"食物名","portion":"重量或份量","calories":该项热量整数}],"detail":"一句话拆解"}
 3. 若为 "exercise"，严格返回：
 {"kind":"exercise","name":"运动概述名称","content":"完整运动项目与时长描述","calories":总消耗整数kcal,"items":[{"name":"运动项目名","portion":"时长或运动量","calories":该项消耗整数}],"detail":"一句话分项拆解"}
 
@@ -205,22 +205,31 @@ def _resolve_meal_slot(cmd="", args="", ai_slot=None, candidate_text="", user_ra
     else:                          # 21:00 ~ 04:59
         return "snack"
 
-def _is_ignored_user_desc(text):
+FOOD_TRIGGER_CMDS = {"/food", "/eat", "/meal", "/calorie", "/饮食", "/热量"}
+
+def _extract_valid_user_desc(text):
+    """提取有效的用户餐食/运动原始描述；剥离 /food 等技能触发前缀，过滤纯指令与无效占位符"""
     if not text:
-        return True
+        return ""
     s = text.strip()
     if not s:
-        return True
-    if s.startswith('/') or s.startswith('[CQ:') or s == '[图片]':
-        return True
+        return ""
+    if s.startswith('/'):
+        parts = s.split(None, 1)
+        if len(parts) > 1 and parts[0].lower() in FOOD_TRIGGER_CMDS:
+            s = parts[1].strip()
+        else:
+            return ""
+    if not s or s.startswith('[CQ:') or s == '[图片]':
+        return ""
     if s in ['确认', '好的', '退出', '导入知轻', '导入知青', '同步知轻']:
-        return True
-    return False
+        return ""
+    return s
 
 def get_last_user_message(qq_id):
     """优先使用 QQMatrix 传入的会话级完整用户输入；兜底从运行日志检索"""
-    session_last = os.environ.get("QQMATRIX_LAST_USER_TEXT", "").strip()
-    if session_last and not _is_ignored_user_desc(session_last):
+    session_last = _extract_valid_user_desc(os.environ.get("QQMATRIX_LAST_USER_TEXT", ""))
+    if session_last:
         return session_last
 
     if not qq_id:
@@ -234,10 +243,9 @@ def get_last_user_message(qq_id):
         for line in reversed(lines[-1000:]):
             m = re.search(r'收到来自 .*?\(' + re.escape(str(qq_id)) + r'\) 的私聊:\s*(.+)', line)
             if m:
-                text = m.group(1).strip()
-                if _is_ignored_user_desc(text):
-                    continue
-                return text
+                desc = _extract_valid_user_desc(m.group(1))
+                if desc:
+                    return desc
     except Exception:
         pass
     return ""
