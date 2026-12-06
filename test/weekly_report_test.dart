@@ -86,6 +86,72 @@ void main() {
       expect(stats.targetDailyCalories, 1500);
       expect(stats.hasSufficientData, isTrue);
     });
+
+    test('仅统计已打卡的计划运动与计划外加练，忽略未打卡的计划运动', () {
+      final today = todayStr();
+      final wd = parseDate(today).weekday;
+      final monday = addDays(today, -(wd - 1));
+
+      final plan = PlanData(
+        version: '1.0',
+        meta: PlanMeta(planName: '测试计划', startedAt: monday, dailyCalorieTarget: 1500),
+        meals: [],
+        exercises: [
+          ExerciseItem(id: 'e_plan_1', name: '正蹬机10kg', time: '18:00', duration: 30, caloriesBurned: 200, days: [1]),
+          ExerciseItem(id: 'e_plan_2', name: '健身基础入门训练', time: '19:00', duration: 20, caloriesBurned: 150, days: [1]),
+        ],
+      );
+      final settings = AppSettings(bmr: 1400, tdee: 1680, dailyCalorieTarget: 1500);
+      final store = RecordStore();
+
+      // 周一快照包含 2 个计划运动 + 1 个临时运动，但只打卡了 e_plan_2，未打卡 e_plan_1
+      store.dayEntries[monday] = [
+        DayEntry(
+          id: 'e_plan_1',
+          kind: 'exercise',
+          slot: '',
+          time: '18:00',
+          content: '正蹬机10kg',
+          calories: 200,
+          source: 'plan',
+          planItemId: 'e_plan_1',
+        ),
+        DayEntry(
+          id: 'e_plan_2',
+          kind: 'exercise',
+          slot: '',
+          time: '19:00',
+          content: '健身基础入门训练',
+          calories: 150,
+          source: 'plan',
+          planItemId: 'e_plan_2',
+        ),
+        DayEntry(
+          id: 'temp_walk',
+          kind: 'exercise',
+          slot: 'exercise',
+          time: '20:00',
+          content: '步行1万步',
+          calories: 300,
+          source: 'manual',
+        ),
+      ];
+      store.checkRecords[monday] = {
+        'exercise:e_plan_2': CheckEntry(checkedAt: 100),
+      };
+
+      final stats = calculateWeeklyReportStats(
+        plan: plan,
+        settings: settings,
+        records: store,
+        weekOffset: 0,
+      );
+
+      expect(stats.exerciseDays, 1);
+      expect(stats.totalExerciseBurn, 450); // 150 + 300
+      expect(stats.exerciseNames, isNot(contains('正蹬机10kg')));
+      expect(stats.exerciseNames, containsAll(['健身基础入门训练', '步行1万步']));
+    });
   });
 
   group('Prompt 与 Markdown 生成测试', () {

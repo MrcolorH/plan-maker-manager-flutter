@@ -212,10 +212,12 @@ WeeklyReportStats calculateWeeklyReportStats({
         totalExerciseBurn += summary.exerciseBurn.round();
       }
 
-      // 提取当日运动名称
+      // 提取当日实际完成的运动名称（计划运动需已打卡，计划外加练直接计入）
       final entries = records.dayEntries[dStr];
       if (entries != null) {
+        final rec = records.checkRecords[dStr] ?? {};
         for (final e in entries.where((e) => e.kind == 'exercise')) {
+          if (e.isPlan && !rec.containsKey(entryCheckKey(e))) continue;
           if (e.items != null && e.items!.isNotEmpty) {
             for (final it in e.items!) {
               if (it.name.isNotEmpty) exerciseNames.add(it.name);
