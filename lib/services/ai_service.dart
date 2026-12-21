@@ -175,6 +175,29 @@ JSON 结构：
 5. 用户提供了体重时，运动消耗按该体重估算
 6. name 用简洁中文（20字内）；meta.dailyCalorieTarget 填用户给定的目标摄入，未给定则省略''';
 
+const String kMonthlyAdviceSys = '''你是资深注册营养师与专业运动减脂教练。
+用户会提供他在减脂 App 中统计好的月度（本月 1 号截至今日，或指定整月）真实减脂数据，包括：带日期的称重/体脂记录、上期参考称重（如有）、有效记录天数的热量摄入/消耗/缺口、三大宏量营养素日均克数与供能比、打卡与运动情况，以及按周分段汇总。
+
+【重要背景：用户并非每天称重】
+- 用户通常隔几天甚至一周以上才称一次体重，请根据全部带日期的称重记录（含上期最近一次参考称重，如有）串联分析整体减脂趋势，结合称重间隔期内的热量缺口与按周执行情况做客观对照；
+- 不要因为称重次数少就草率否定数据价值，也不要把未记录饮食/运动的天数误判为“绝食”；
+- 热量收支与日均数据已仅按有效记录天数精确汇总，请勿做繁杂的数据重算。
+
+【你的核心任务】
+把重点放在本阶段减脂成效复盘、体重趋势与理论缺口的匹配分析（如水分/糖原波动或潜在漏记提醒）、饮食结构优缺点，以及接下来切实可执行的微习惯调整建议上。
+
+严格只返回一个 JSON 对象，不要输出任何额外的问候、寒暄或 markdown 围栏标记：
+{
+  "headline": "一句话核心评价（15字内，如：月度趋势稳健，蛋白需再补足 / 缺口达标，建议稳住节奏）",
+  "review": "月度点评（150~260字，串联全部称重记录评价趋势与掉秤速度，结合有效记录天数点评热量缺口达成度、三大营养素合理性与运动配合，指明主要亮点与具体短板）",
+  "suggestions": [
+    "第1条接下来落地建议（具体到三餐或摄入微调，如：早餐增加1个水煮蛋，将日均蛋白质补足至75g）",
+    "第2条接下来落地建议（针对饮食控油、记录连续性或某餐习惯的改进建议）",
+    "第3条接下来落地建议（针对运动频次、非运动消耗NEAT、称重节奏或热量预算的微调建议）"
+  ],
+  "encouragement": "教练寄语（40~80字，结合长期主义、平台期与心态给予真诚、科学的鼓励）"
+}''';
+
 const String kWeeklyAdviceSys = '''你是资深注册营养师与专业运动减脂教练。
 用户会提供他在减脂 App 中统计好的过去 7 天真实减脂数据（包含体重体脂变化、每日摄入/消耗/热量缺口、三大营养素实际克数与供能比、打卡与运动情况）。
 
@@ -491,14 +514,17 @@ MealRecommendationResult parseMealRecommendation(String text) {
   );
 }
 
-/// 解析 AI 周报建议（支持 JSON 解析与纯文本降级提取）
-WeeklyAdviceResult parseWeeklyAdvice(String text) {
+/// 解析 AI 复盘建议（支持 JSON 解析与纯文本降级提取）
+WeeklyAdviceResult parseWeeklyAdvice(
+  String text, {
+  String defaultHeadline = '减脂周度复盘与建议',
+}) {
   final json = extractJsonObj(text);
   if (json != null && (json['review'] != null || json['suggestions'] != null)) {
     return WeeklyAdviceResult.fromJson(json);
   }
 
-  var headline = '减脂周度复盘与建议';
+  var headline = defaultHeadline;
   final suggestions = <String>[];
   final reviewBuffer = StringBuffer();
   final encBuffer = StringBuffer();
@@ -506,10 +532,18 @@ WeeklyAdviceResult parseWeeklyAdvice(String text) {
 
   final lines = text.split('\n').map((l) => l.trim()).where((l) => l.isNotEmpty).toList();
   for (final line in lines) {
-    if (line.contains('本周点评') || line.contains('整体点评')) {
+    if (line.contains('本周点评') ||
+        line.contains('本月点评') ||
+        line.contains('月度点评') ||
+        line.contains('阶段点评') ||
+        line.contains('整体点评')) {
       currentSection = 'review';
       continue;
-    } else if (line.contains('建议') || line.contains('下周建议')) {
+    } else if (line.contains('建议') ||
+        line.contains('下周建议') ||
+        line.contains('后续建议') ||
+        line.contains('接下来建议') ||
+        line.contains('下阶段建议')) {
       currentSection = 'suggestions';
       continue;
     } else if (line.contains('寄语') || line.contains('心态') || line.contains('教练寄语')) {
@@ -528,7 +562,7 @@ WeeklyAdviceResult parseWeeklyAdvice(String text) {
       }
     } else if (currentSection == 'encouragement') {
       encBuffer.writeln(line);
-    } else if (headline == '减脂周度复盘与建议' && line.length < 30 && !line.startsWith('#')) {
+    } else if (headline == defaultHeadline && line.length < 30 && !line.startsWith('#')) {
       headline = line.replaceAll(RegExp(r'[*#]'), '').trim();
     }
   }
@@ -1556,6 +1590,28 @@ class AiService {
     if (obj == null) throw Exception('AI 未返回有效的 JSON，请重试或改用手动模式');
     obj['version'] = '1.0';
     return obj;
+  }
+
+  /// 月度复盘「AI 营养师点评与建议」：根据月初至今（或整月）真实数据生成定性分析与后续建议
+  Future<WeeklyAdviceResult> generateMonthlyAdvice(
+    AiConfig config,
+    String statsSummary, {
+    void Function(Map<String, dynamic>)? onUsage,
+  }) async {
+    final messages = [
+      {'role': 'system', 'content': kMonthlyAdviceSys},
+      {
+        'role': 'user',
+        'content': '请根据以下我本月（月初截至当前统计日）的真实减脂数据，串联全部称重与饮食运动记录，给出专业客观的月度复盘与接下来建议：\n\n$statsSummary',
+      },
+    ];
+    final content = await chat(
+      config,
+      messages,
+      timeoutMs: 60000,
+      onUsage: onUsage,
+    );
+    return parseWeeklyAdvice(content, defaultHeadline: '减脂月度复盘与建议');
   }
 
   /// 周报「AI 营养师点评与建议」：根据本地统计数据生成定性分析与下周建议

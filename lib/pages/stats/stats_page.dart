@@ -22,13 +22,14 @@ import '../../services/ai_service.dart';
 import '../../theme/app_theme.dart';
 import '../../utils/calorie_utils.dart';
 import '../../utils/date_utils.dart';
+import '../../utils/monthly_report_utils.dart' show clampToCurrentMonth;
 import '../../utils/plan_utils.dart';
 import '../../widgets/ai_config_sheet.dart';
 import '../../widgets/exercise_breakdown_table.dart';
 import '../../widgets/meal_card.dart';
 import '../../widgets/readonly_sync_banner.dart';
 import '../today/daily_verify_page.dart';
-import 'weekly_report_page.dart';
+import 'monthly_report_page.dart';
 
 class StatsPage extends StatefulWidget {
   const StatsPage({super.key});
@@ -143,12 +144,7 @@ class _StatsPageState extends State<StatsPage> {
                   style: const TextStyle(fontSize: 11, color: AppColors.textSub)),
               const Spacer(),
               GestureDetector(
-                onTap: () {
-                  Navigator.push(
-                    context,
-                    MaterialPageRoute(builder: (_) => const WeeklyReportPage()),
-                  );
-                },
+                onTap: () => _openMonthlyReport(context),
                 child: Container(
                   padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                   decoration: BoxDecoration(
@@ -161,7 +157,7 @@ class _StatsPageState extends State<StatsPage> {
                       Text('✨', style: TextStyle(fontSize: 10)),
                       SizedBox(width: 3),
                       Text(
-                        'AI 周复盘',
+                        'AI 月复盘',
                         style: TextStyle(
                           fontSize: 11,
                           fontWeight: FontWeight.bold,
@@ -251,36 +247,6 @@ class _StatsPageState extends State<StatsPage> {
           const SizedBox(height: 6),
           const Text('0 线以上=缺口（掉秤方向，绿），以下=超标（橙）；点某天可补录',
               style: TextStyle(fontSize: 10, color: AppColors.textFaint)),
-          const SizedBox(height: 10),
-          GestureDetector(
-            onTap: () {
-              Navigator.push(
-                context,
-                MaterialPageRoute(builder: (_) => const WeeklyReportPage()),
-              );
-            },
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-              decoration: BoxDecoration(
-                color: AppColors.tagBg,
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: const Row(
-                children: [
-                  Text('🌿', style: TextStyle(fontSize: 12)),
-                  SizedBox(width: 6),
-                  Expanded(
-                    child: Text(
-                      'AI 周度复盘与未来减脂建议',
-                      style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: AppColors.text),
-                    ),
-                  ),
-                  Text('生成长图海报', style: TextStyle(fontSize: 10, color: AppColors.primary, fontWeight: FontWeight.w500)),
-                  Icon(Icons.chevron_right, size: 14, color: AppColors.primary),
-                ],
-              ),
-            ),
-          ),
         ],
       ),
     );
@@ -393,6 +359,44 @@ class _StatsPageState extends State<StatsPage> {
                     style: const TextStyle(fontSize: 10, color: AppColors.textFaint))
                 : const Text('点某天可查看当天吃了什么',
                     style: TextStyle(fontSize: 10, color: AppColors.textFaint)),
+          ),
+          const SizedBox(height: 10),
+          GestureDetector(
+            onTap: () => _openMonthlyReport(
+              context,
+              year: _month.year,
+              month: _month.month,
+            ),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              decoration: BoxDecoration(
+                color: AppColors.tagBg,
+                borderRadius: BorderRadius.circular(8),
+              ),
+                  child: Row(
+                children: [
+                  const Text('🌿', style: TextStyle(fontSize: 12)),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Builder(
+                      builder: (_) {
+                        final now = DateTime.now();
+                        final isPastMonth = _month.year < now.year ||
+                            (_month.year == now.year && _month.month < now.month);
+                        return Text(
+                          isPastMonth
+                              ? 'AI 月度复盘与减脂建议（${_month.month}月整月）'
+                              : 'AI 月度复盘与减脂建议（月初至今）',
+                          style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: AppColors.text),
+                        );
+                      },
+                    ),
+                  ),
+                  const Text('生成长图海报', style: TextStyle(fontSize: 10, color: AppColors.primary, fontWeight: FontWeight.w500)),
+                  const Icon(Icons.chevron_right, size: 14, color: AppColors.primary),
+                ],
+              ),
+            ),
           ),
         ],
       ),
@@ -559,6 +563,20 @@ class _StatsPageState extends State<StatsPage> {
     );
   }
 
+  void _openMonthlyReport(BuildContext context, {int? year, int? month}) {
+    final now = DateTime.now();
+    final target = clampToCurrentMonth(year ?? now.year, month ?? now.month);
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => MonthlyReportPage(
+          initialYear: target.year,
+          initialMonth: target.month,
+        ),
+      ),
+    );
+  }
+
   void _openMonthReview(BuildContext context) {
     final plan = context.read<PlanProvider>().plan;
     final records = context.read<RecordProvider>();
@@ -569,7 +587,11 @@ class _StatsPageState extends State<StatsPage> {
       isScrollControlled: true,
       backgroundColor: Colors.white,
       shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(16))),
-      builder: (ctx) => _MonthReviewSheet(review: review),
+      builder: (ctx) => _MonthReviewSheet(
+        review: review,
+        year: _month.year,
+        month: _month.month,
+      ),
     );
   }
 }
@@ -1884,7 +1906,13 @@ class _RecordSheetState extends State<_RecordSheet> {
 /// 月回顾弹层
 class _MonthReviewSheet extends StatelessWidget {
   final MonthReview review;
-  const _MonthReviewSheet({required this.review});
+  final int year;
+  final int month;
+  const _MonthReviewSheet({
+    required this.review,
+    required this.year,
+    required this.month,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -1917,6 +1945,34 @@ class _MonthReviewSheet extends StatelessWidget {
           if (r.maxBurnDay != null) _maxCard(context, '🔥 消耗最多的一天', r.maxBurnDay!),
           const SizedBox(height: 8),
           if (r.maxIntakeDay != null) _maxCard(context, '🍽 摄入最多的一天', r.maxIntakeDay!),
+          const SizedBox(height: 12),
+          SizedBox(
+            width: double.infinity,
+            child: ElevatedButton.icon(
+              onPressed: () {
+                final target = clampToCurrentMonth(year, month);
+                Navigator.pop(context);
+                Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => MonthlyReportPage(
+                      initialYear: target.year,
+                      initialMonth: target.month,
+                    ),
+                  ),
+                );
+              },
+              icon: const Icon(Icons.auto_awesome, size: 15),
+              label: Text('打开 $month 月 AI 复盘与长图', style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: AppColors.primary,
+                foregroundColor: Colors.white,
+                elevation: 0,
+                padding: const EdgeInsets.symmetric(vertical: 11),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+              ),
+            ),
+          ),
         ],
       ),
     );

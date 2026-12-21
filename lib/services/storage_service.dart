@@ -24,6 +24,7 @@ class StorageService {
   static const String kUserFoods = 'userFoods';
   static const String kAiEstimateCache = 'aiEstimateCache';
   static const String kWeeklyReportCache = 'weeklyReportCache';
+  static const String kMonthlyReportCache = 'monthlyReportCache';
 
   late SharedPreferences _prefs;
   bool _ready = false;
