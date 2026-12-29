@@ -37,7 +37,7 @@ class CloudAutoSyncService with WidgetsBindingObserver {
   Timer? _uploadTimer;
   bool _attached = false;
   bool _applyingRemote = false;
-  bool _uploading = false;
+  Future<bool>? _activeUploadFuture;
   Future<void>? _activeSyncNow;
   String? _lastUploadedDataJson;
 
@@ -116,11 +116,43 @@ class CloudAutoSyncService with WidgetsBindingObserver {
     }
   }
 
-  /// 主设备立即上传当前全量快照（供防抖、退后台、退出登录前调用）
-  Future<bool> uploadNow({bool isAutoSync = true}) async {
+  /// 主设备立即上传当前全量快照（供防抖、退后台、收件箱 ack 前、退出登录前调用）
+  /// [ensureLatest]：若已有上传任务在飞，等待其完成后如本地仍有未上传变更，再补传一次最新快照
+  Future<bool> uploadNow({bool isAutoSync = true, bool ensureLatest = false}) async {
+    if (_activeUploadFuture != null) {
+      final firstOk = await _activeUploadFuture!;
+      if (!ensureLatest) return firstOk;
+      final sync = SyncService();
+      if (!sync.isLoggedIn || !sync.isPrimary || !sync.initialAligned) return false;
+      if (_plan == null || _record == null || _settings == null || _onboarding == null || _usage == null) {
+        return false;
+      }
+      final currentData = captureBackupData(
+        plan: _plan!,
+        record: _record!,
+        settings: _settings!,
+        onboarding: _onboarding!,
+        usage: _usage!,
+      );
+      if (!hasBackupContent(currentData)) return false;
+      final currentJson = jsonEncode(currentData.toJson());
+      if (firstOk && !sync.hasDirtyChanges && currentJson == _lastUploadedDataJson) {
+        return true;
+      }
+    }
+
+    final future = _doUploadNow(isAutoSync: isAutoSync);
+    _activeUploadFuture = future;
+    try {
+      return await future;
+    } finally {
+      _activeUploadFuture = null;
+    }
+  }
+
+  Future<bool> _doUploadNow({bool isAutoSync = true}) async {
     final sync = SyncService();
     if (!sync.isLoggedIn || !sync.isPrimary || !sync.initialAligned) return false;
-    if (_uploading) return false;
     if (_plan == null || _record == null || _settings == null || _onboarding == null || _usage == null) {
       return false;
     }
@@ -140,34 +172,29 @@ class CloudAutoSyncService with WidgetsBindingObserver {
       return true;
     }
 
-    _uploading = true;
-    try {
-      final fullStr = encodeBackup(data);
-      final payload = jsonDecode(fullStr) as Map<String, dynamic>;
-      final res = await sync.uploadSnapshot(
-        payload: payload,
-        baseVersion: sync.localVersion > 0 ? sync.localVersion : null,
-        isAutoSync: isAutoSync,
-      );
+    final fullStr = encodeBackup(data);
+    final payload = jsonDecode(fullStr) as Map<String, dynamic>;
+    final res = await sync.uploadSnapshot(
+      payload: payload,
+      baseVersion: sync.localVersion > 0 ? sync.localVersion : null,
+      isAutoSync: isAutoSync,
+    );
 
-      if (res['success'] == true) {
-        _lastUploadedDataJson = dataJson;
-        return true;
-      }
-
-      if (res['code'] == 'PRIMARY_CHANGED') {
-        await _handleDemotedToReplica(res['primaryDeviceName'] as String?);
-        return false;
-      }
-
-      if (res['code'] == 'VERSION_CONFLICT') {
-        // 极端情况下云端版本领先，先拉取同步再由用户或下一次改动触发
-        await _pullAndApplySnapshot();
-      }
-      return false;
-    } finally {
-      _uploading = false;
+    if (res['success'] == true) {
+      _lastUploadedDataJson = dataJson;
+      return true;
     }
+
+    if (res['code'] == 'PRIMARY_CHANGED') {
+      await _handleDemotedToReplica(res['primaryDeviceName'] as String?);
+      return false;
+    }
+
+    if (res['code'] == 'VERSION_CONFLICT') {
+      // 极端情况下云端版本领先，先拉取同步再由用户或下一次改动触发
+      await _pullAndApplySnapshot();
+    }
+    return false;
   }
 
   /// 统一同步入口：启动 / 切前台 / 下拉刷新调用
@@ -242,22 +269,51 @@ class CloudAutoSyncService with WidgetsBindingObserver {
       }
     }
 
+    final ackIds = <String>[];
     final inboxCount = await sync.syncInboxToLocal(
       _record!,
       aiConfig: _settings!.settings.ai,
       userProfile: _onboarding?.state.profile,
       onUsage: _usage!.addUsage,
       ackOnServer: true,
+      deferAck: true,
+      collectedAckIds: ackIds,
     );
 
     if (inboxCount > 0) {
       await sync.updateRoleState(dirty: true);
-      unawaited(uploadNow(isAutoSync: true));
-      if (showFeedback) {
-        onToast?.call('已同步 $inboxCount 条来自 QQ 机器人的打卡记录！');
+    }
+
+    // 核心一致性保障：先确保包含新记录的最新快照已成功上传至云端，再向服务端确认消费 (ack)
+    // 彻底杜绝“收件箱已标记 is_consumed=1 但快照尚未更新”导致的丢记录问题
+    if (ackIds.isNotEmpty) {
+      _uploadTimer?.cancel();
+      final uploaded = await uploadNow(isAutoSync: true, ensureLatest: true);
+      if (uploaded) {
+        final acked = await sync.ackInboxEntries(ackIds);
+        if (showFeedback) {
+          if (acked && inboxCount > 0) {
+            onToast?.call('已同步 $inboxCount 条来自 QQ 机器人的打卡记录！');
+          } else if (acked) {
+            onToast?.call('当前已是最新云端数据');
+          } else {
+            onToast?.call('记录已备份至云端，收件箱状态将在下次同步时确认');
+          }
+        }
+      } else if (showFeedback) {
+        onToast?.call(
+          inboxCount > 0
+              ? '已拉取 $inboxCount 条记录到本地，但云端快照备份失败，暂未标记已消费（下次同步重试）'
+              : '本地已有记录，但云端快照备份失败，暂未标记已消费',
+        );
       }
     } else if (sync.hasDirtyChanges && sync.initialAligned) {
       unawaited(uploadNow(isAutoSync: true));
+      if (showFeedback) {
+        onToast?.call('正在上传本地最新数据至云端');
+      }
+    } else if (showFeedback) {
+      onToast?.call('当前已是最新云端数据');
     }
   }
 

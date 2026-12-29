@@ -176,6 +176,9 @@ class _CloudSyncPageState extends State<CloudSyncPage> {
       }
       _showToast(_isRegisterMode ? '注册并设为主设备成功！' : '登录并设为主设备成功！');
     }
+    if (mounted) {
+      await CloudAutoSyncService.instance.syncNow();
+    }
   }
 
   Future<bool> _pullAndApplyFromCloud() async {
@@ -514,6 +517,186 @@ class _CloudSyncPageState extends State<CloudSyncPage> {
     }
   }
 
+  Future<void> _showResetPasswordDialog() async {
+    final userCtrl = TextEditingController(text: _usernameController.text.trim());
+    final codeCtrl = TextEditingController();
+    final newPwdCtrl = TextEditingController();
+    final confirmPwdCtrl = TextEditingController();
+    String? inlineError;
+    bool submitting = false;
+
+    final result = await showDialog<({String username, String message})>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          Future<void> submit() async {
+            final u = userCtrl.text.trim();
+            final c = codeCtrl.text.trim();
+            final p1 = newPwdCtrl.text;
+            final p2 = confirmPwdCtrl.text;
+
+            if (u.isEmpty || c.isEmpty || p1.isEmpty || p2.isEmpty) {
+              setDialogState(() => inlineError = '请完整填写所有字段');
+              return;
+            }
+            if (!RegExp(r'^\d{6}$').hasMatch(c)) {
+              setDialogState(() => inlineError = '验证码必须为 6 位数字');
+              return;
+            }
+            if (p1.length < 6) {
+              setDialogState(() => inlineError = '新密码长度至少需 6 位');
+              return;
+            }
+            if (p1 != p2) {
+              setDialogState(() => inlineError = '两次输入的新密码不一致');
+              return;
+            }
+
+            setDialogState(() {
+              submitting = true;
+              inlineError = null;
+            });
+
+            final res = await _syncService.resetPassword(
+              username: u,
+              code: c,
+              newPassword: p1,
+            );
+
+            if (!ctx.mounted) return;
+            if (res['success'] == true) {
+              Navigator.pop(ctx, (
+                username: res['username']?.toString() ?? u,
+                message: res['message']?.toString() ?? '密码重置成功，请使用新密码登录',
+              ));
+            } else {
+              setDialogState(() {
+                submitting = false;
+                inlineError = res['message']?.toString() ?? '重置失败，请核对信息后重试';
+              });
+            }
+          }
+
+          return AlertDialog(
+            title: const Row(
+              children: [
+                Icon(Icons.lock_reset, color: AppColors.primary),
+                SizedBox(width: 8),
+                Text('通过萌萌重置密码'),
+              ],
+            ),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: Colors.blue.withValues(alpha: 0.08),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: Colors.blue.withValues(alpha: 0.25)),
+                    ),
+                    child: const Text(
+                      '1. 请用已绑定的 QQ 私聊萌萌发送「重置密码」或「/resetpwd」。\n'
+                      '2. 将收到的账号、6 位验证码填入下方并设置新密码（5 分钟内有效，单次使用）。',
+                      style: TextStyle(fontSize: 12, height: 1.5, color: AppColors.text),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: userCtrl,
+                    enabled: !submitting,
+                    decoration: const InputDecoration(
+                      labelText: '知轻用户名',
+                      isDense: true,
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: codeCtrl,
+                    enabled: !submitting,
+                    keyboardType: TextInputType.number,
+                    maxLength: 6,
+                    inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                    decoration: const InputDecoration(
+                      labelText: '6 位验证码',
+                      counterText: '',
+                      isDense: true,
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: newPwdCtrl,
+                    enabled: !submitting,
+                    obscureText: true,
+                    decoration: const InputDecoration(
+                      labelText: '新密码（至少 6 位）',
+                      isDense: true,
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: confirmPwdCtrl,
+                    enabled: !submitting,
+                    obscureText: true,
+                    decoration: const InputDecoration(
+                      labelText: '确认新密码',
+                      isDense: true,
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                  if (inlineError != null) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      inlineError!,
+                      style: const TextStyle(fontSize: 12, color: Colors.red),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: submitting ? null : () => Navigator.pop(ctx),
+                child: const Text('取消'),
+              ),
+              ElevatedButton(
+                onPressed: submitting ? null : submit,
+                child: submitting
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Text('确认重置'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+
+    userCtrl.dispose();
+    codeCtrl.dispose();
+    newPwdCtrl.dispose();
+    confirmPwdCtrl.dispose();
+
+    if (result != null && mounted) {
+      setState(() {
+        _isRegisterMode = false;
+        _usernameController.text = result.username;
+        _passwordController.clear();
+      });
+      _showToast(result.message);
+    }
+  }
+
   void _showToast(String msg) {
     if (!mounted) return;
     ScaffoldMessenger.of(context)
@@ -557,7 +740,7 @@ class _CloudSyncPageState extends State<CloudSyncPage> {
                       TextField(
                         controller: _serverUrlController,
                         decoration: const InputDecoration(
-                          hintText: 'https://api.zhiqing.fun',
+                          hintText: 'https://frp.zhiqing.fun:53262',
                           isDense: true,
                           border: OutlineInputBorder(),
                         ),
@@ -804,8 +987,21 @@ class _CloudSyncPageState extends State<CloudSyncPage> {
                               border: OutlineInputBorder(),
                             ),
                           ),
+                        ] else ...[
+                          Align(
+                            alignment: Alignment.centerRight,
+                            child: TextButton.icon(
+                              onPressed: _isLoading ? null : _showResetPasswordDialog,
+                              icon: const Icon(Icons.lock_reset, size: 16),
+                              label: const Text('忘记密码？通过萌萌重置'),
+                              style: TextButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+                              ),
+                            ),
+                          ),
                         ],
-                        const SizedBox(height: 16),
+                        const SizedBox(height: 12),
                         SizedBox(
                           width: double.infinity,
                           height: 44,

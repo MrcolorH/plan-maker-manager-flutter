@@ -21,6 +21,25 @@ const MEAL_SKILL_IDS = new Set([
   'sync',
 ]);
 
+function getLocalToday() {
+  const d = new Date();
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+function firstLineTitle(content, fallback) {
+  if (typeof content !== 'string' || !content.trim()) return fallback;
+  return content.trim().split(/\r?\n/)[0].replace(/^【|】$/g, '').trim() || fallback;
+}
+
+function formatHHMM(unixSeconds) {
+  if (!unixSeconds) return '';
+  const dt = new Date(unixSeconds * 1000);
+  return `${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}`;
+}
+
 export default async function inboxRoutes(fastify, options) {
   // 1. QQ 机器人写入待录入信箱 (仅限 127.0.0.1 访问)
   fastify.post('/internal/inbox/push', async (request, reply) => {
@@ -249,12 +268,7 @@ export default async function inboxRoutes(fastify, options) {
       }
     }
 
-    // 本地日期 (避免 UTC 导致的东八区早 8 点前跨天问题)
-    const d = new Date();
-    const year = d.getFullYear();
-    const month = String(d.getMonth() + 1).padStart(2, '0');
-    const day = String(d.getDate()).padStart(2, '0');
-    const today = `${year}-${month}-${day}`;
+    const today = getLocalToday();
 
     const entryId = crypto.randomUUID();
     const now = Math.floor(Date.now() / 1000);
@@ -305,6 +319,193 @@ export default async function inboxRoutes(fastify, options) {
         detail: storedDetail,
         items: finalItems || []
       }
+    };
+  });
+
+  // 5. QQ 机器人查询指定日期（默认今日）待同步记录列表 (仅限 127.0.0.1 访问)
+  fastify.get('/internal/inbox/list', async (request, reply) => {
+    const { qqId, date } = request.query || {};
+    if (!qqId) {
+      return reply.status(400).send({
+        error: { code: 'BAD_REQUEST', message: '缺少 qqId 参数' }
+      });
+    }
+
+    const binding = db.prepare('SELECT user_id FROM user_qq_bindings WHERE qq_id = ?').get(qqId.toString());
+    if (!binding) {
+      return reply.status(404).send({
+        error: {
+          code: 'UNBOUND_QQ',
+          message: `QQ (${qqId}) 尚未绑定知轻账号，无法查询待同步记录。请在 App 生成绑定码进行绑定。`
+        }
+      });
+    }
+
+    const targetDate = /^\d{4}-\d{2}-\d{2}$/.test(String(date || ''))
+      ? String(date)
+      : getLocalToday();
+
+    const rows = db.prepare(`
+      SELECT id, date, kind, slot, content, calories, protein, carbs, fat, created_at
+      FROM pending_entries
+      WHERE user_id = ? AND date = ? AND is_consumed = 0
+      ORDER BY created_at ASC, rowid ASC
+    `).all(binding.user_id, targetDate);
+
+    const consumedRow = db.prepare(`
+      SELECT count(*) as count
+      FROM pending_entries
+      WHERE user_id = ? AND date = ? AND is_consumed = 1
+    `).get(binding.user_id, targetDate);
+
+    const entries = rows.map((row, idx) => {
+      const kind = row.kind === 'exercise' ? 'exercise' : 'meal';
+      return {
+        index: idx + 1,
+        id: row.id,
+        date: row.date,
+        kind,
+        slot: kind === 'exercise' ? '' : (row.slot || 'lunch'),
+        title: firstLineTitle(row.content, kind === 'exercise' ? '临时运动' : '餐品打卡'),
+        content: row.content,
+        calories: row.calories,
+        protein: row.protein || 0,
+        carbs: row.carbs || 0,
+        fat: row.fat || 0,
+        time: formatHHMM(row.created_at),
+        createdAt: row.created_at,
+      };
+    });
+
+    return {
+      success: true,
+      date: targetDate,
+      entries,
+      consumedCount: consumedRow?.count || 0,
+    };
+  });
+
+  // 6. QQ 机器人删除未同步（is_consumed = 0）的云端待录入记录 (仅限 127.0.0.1 访问)
+  fastify.post('/internal/inbox/delete', async (request, reply) => {
+    const { qqId, id, date, index, latest } = request.body || {};
+    if (!qqId) {
+      return reply.status(400).send({
+        error: { code: 'BAD_REQUEST', message: '缺少 qqId 参数' }
+      });
+    }
+
+    const binding = db.prepare('SELECT user_id FROM user_qq_bindings WHERE qq_id = ?').get(qqId.toString());
+    if (!binding) {
+      return reply.status(404).send({
+        error: {
+          code: 'UNBOUND_QQ',
+          message: `QQ (${qqId}) 尚未绑定知轻账号，无法删除记录。请在 App 生成绑定码进行绑定。`
+        }
+      });
+    }
+
+    const targetDate = /^\d{4}-\d{2}-\d{2}$/.test(String(date || ''))
+      ? String(date)
+      : getLocalToday();
+
+    let targetRow = null;
+    if (typeof id === 'string' && id.trim()) {
+      targetRow = db.prepare(`
+        SELECT * FROM pending_entries WHERE id = ? AND user_id = ?
+      `).get(id.trim(), binding.user_id);
+
+      if (!targetRow) {
+        return reply.status(404).send({
+          error: { code: 'NOT_FOUND', message: '未找到对应的待同步记录' }
+        });
+      }
+      if (targetRow.is_consumed !== 0) {
+        return reply.status(409).send({
+          error: {
+            code: 'ALREADY_CONSUMED',
+            message: '该记录已同步至知轻 App，无法从待同步队列删除。请在 App 内直接修改餐次或删除。'
+          }
+        });
+      }
+    } else if (latest === true) {
+      targetRow = db.prepare(`
+        SELECT * FROM pending_entries
+        WHERE user_id = ? AND date = ? AND is_consumed = 0
+        ORDER BY created_at DESC, rowid DESC
+        LIMIT 1
+      `).get(binding.user_id, targetDate);
+
+      if (!targetRow) {
+        return reply.status(404).send({
+          error: { code: 'NOT_FOUND', message: `${targetDate} 暂无可删除的待同步记录` }
+        });
+      }
+    } else if (Number.isInteger(Number(index)) && Number(index) >= 1) {
+      const idx = Number(index);
+      const rows = db.prepare(`
+        SELECT * FROM pending_entries
+        WHERE user_id = ? AND date = ? AND is_consumed = 0
+        ORDER BY created_at ASC, rowid ASC
+      `).all(binding.user_id, targetDate);
+
+      targetRow = rows[idx - 1] || null;
+      if (!targetRow) {
+        return reply.status(404).send({
+          error: {
+            code: 'NOT_FOUND',
+            message: `序号 ${idx} 超出范围（当前共 ${rows.length} 条待同步记录）`
+          }
+        });
+      }
+    } else {
+      return reply.status(400).send({
+        error: { code: 'BAD_REQUEST', message: '请指定要删除的记录 (id / index / latest)' }
+      });
+    }
+
+    const delResult = db.prepare(`
+      DELETE FROM pending_entries WHERE id = ? AND user_id = ? AND is_consumed = 0
+    `).run(targetRow.id, binding.user_id);
+
+    if (delResult.changes === 0) {
+      const stillExists = db.prepare(`
+        SELECT is_consumed FROM pending_entries WHERE id = ? AND user_id = ?
+      `).get(targetRow.id, binding.user_id);
+      if (stillExists && stillExists.is_consumed !== 0) {
+        return reply.status(409).send({
+          error: {
+            code: 'ALREADY_CONSUMED',
+            message: '该记录刚已同步至知轻 App，请在 App 内直接修改餐次或删除。'
+          }
+        });
+      }
+      return reply.status(404).send({
+        error: { code: 'NOT_FOUND', message: '未找到对应的待同步记录' }
+      });
+    }
+
+    const remainingRow = db.prepare(`
+      SELECT count(*) as count FROM pending_entries
+      WHERE user_id = ? AND date = ? AND is_consumed = 0
+    `).get(binding.user_id, targetRow.date);
+
+    const kind = targetRow.kind === 'exercise' ? 'exercise' : 'meal';
+    return {
+      success: true,
+      deleted: {
+        id: targetRow.id,
+        date: targetRow.date,
+        kind,
+        slot: kind === 'exercise' ? '' : (targetRow.slot || 'lunch'),
+        title: firstLineTitle(targetRow.content, kind === 'exercise' ? '临时运动' : '餐品打卡'),
+        content: targetRow.content,
+        calories: targetRow.calories,
+        protein: targetRow.protein || 0,
+        carbs: targetRow.carbs || 0,
+        fat: targetRow.fat || 0,
+        time: formatHHMM(targetRow.created_at),
+      },
+      remainingCount: remainingRow?.count || 0,
     };
   });
 

@@ -488,16 +488,30 @@ export function parseMealText(text) {
     }
   }
 
-  // 5. 智能识别餐次 slot
-  const d = new Date();
-  const hour = d.getHours();
-  let slot = 'lunch';
-  if (clean.includes('早餐') || clean.includes('早饭') || (!clean.includes('午') && !clean.includes('晚') && hour >= 4 && hour < 10)) {
-    slot = 'breakfast';
-  } else if (clean.includes('晚餐') || clean.includes('晚饭') || (!clean.includes('午') && hour >= 16 && hour < 22)) {
-    slot = 'dinner';
-  } else if (clean.includes('加餐') || clean.includes('下午茶') || clean.includes('零食') || hour >= 22 || hour < 4) {
+  // 5. 智能识别餐次 slot（显式餐次词优先，未提及再按本地时间兜底，窗口与插件保持一致）
+  let slot = '';
+  if (clean.includes('加餐') || clean.includes('下午茶') || clean.includes('零食') || clean.includes('夜宵') || clean.includes('宵夜')) {
     slot = 'snack';
+  } else if (clean.includes('早餐') || clean.includes('早饭')) {
+    slot = 'breakfast';
+  } else if (clean.includes('午餐') || clean.includes('午饭') || clean.includes('中饭')) {
+    slot = 'lunch';
+  } else if (clean.includes('晚餐') || clean.includes('晚饭')) {
+    slot = 'dinner';
+  } else {
+    const d = new Date();
+    const minutes = d.getHours() * 60 + d.getMinutes();
+    if (minutes >= 300 && minutes <= 629) {        // 05:00 ~ 10:29
+      slot = 'breakfast';
+    } else if (minutes >= 630 && minutes <= 899) { // 10:30 ~ 14:59
+      slot = 'lunch';
+    } else if (minutes >= 900 && minutes <= 1019) { // 15:00 ~ 16:59
+      slot = 'snack';
+    } else if (minutes >= 1020 && minutes <= 1259) { // 17:00 ~ 20:59
+      slot = 'dinner';
+    } else {
+      slot = 'snack';
+    }
   }
 
   // 6. 构造 content

@@ -41,8 +41,8 @@ class SyncService extends ChangeNotifier {
   static const String _keyInitialAligned = 'cloud_sync_initial_aligned';
   static const String _keyDirty = 'cloud_sync_dirty';
 
-  // 默认指向正式域名 (待解析生效后即连)，开发期可切换为本地 http://10.0.2.2:3000 或内网IP
-  static const String defaultServerUrl = 'https://api.zhiqing.fun';
+  // 默认指向正式公网入口（Sakura FRP -> 本地统一 HTTPS 网关 -> 知轻同步服务）
+  static const String defaultServerUrl = 'https://frp.zhiqing.fun:53262';
 
   final Dio _dio = Dio(
     BaseOptions(
@@ -220,7 +220,7 @@ class SyncService extends ChangeNotifier {
     await prefs.setString(_keyServerUrl, _serverUrl);
   }
 
-  /// 一键检测云端微服务与 Cloudflare 隧道连接健康度
+  /// 一键检测云端微服务连接健康度
   Future<Map<String, dynamic>> testConnection() async {
     try {
       final res = await _dio.get(
@@ -235,8 +235,11 @@ class SyncService extends ChangeNotifier {
       }
       return {'success': false, 'message': '服务响应异常 (HTTP ${res.statusCode}) ⚠️'};
     } on DioException catch (e) {
+      if (e.response?.statusCode == 404) {
+        return {'success': false, 'message': '接口不存在 (404)，请检查地址是否为 $defaultServerUrl ❌'};
+      }
       if (e.response?.statusCode == 530) {
-        return {'success': false, 'message': 'Cloudflare 隧道未就绪 (530)，请确认电脑守护进程已开启 ❌'};
+        return {'success': false, 'message': '隧道未就绪 (530)，请确认电脑端网关服务已开启 ❌'};
       }
       return {'success': false, 'message': '连接失败 (${e.response?.statusCode ?? e.type.name}) ❌'};
     } catch (e) {
@@ -291,6 +294,37 @@ class SyncService extends ChangeNotifier {
       return {'success': false, 'message': '登录失败'};
     } on DioException catch (e) {
       return _handleDioError(e);
+    }
+  }
+
+  /// 通过已绑定 QQ（萌萌下发的一次性 6 位验证码）重置密码
+  Future<Map<String, dynamic>> resetPassword({
+    required String username,
+    required String code,
+    required String newPassword,
+  }) async {
+    try {
+      final res = await _dio.post(
+        '$_serverUrl/api/v1/auth/reset-password',
+        data: {
+          'username': username,
+          'code': code,
+          'newPassword': newPassword,
+        },
+      );
+      if (res.statusCode == 200 && res.data is Map) {
+        final data = Map<String, dynamic>.from(res.data as Map);
+        return {
+          'success': true,
+          'username': data['username']?.toString() ?? username,
+          'message': data['message']?.toString() ?? '密码重置成功，请使用新密码登录',
+        };
+      }
+      return {'success': false, 'message': '重置密码失败'};
+    } on DioException catch (e) {
+      return _handleDioError(e);
+    } catch (e) {
+      return {'success': false, 'message': '重置密码异常: $e'};
     }
   }
 
@@ -401,12 +435,15 @@ class SyncService extends ChangeNotifier {
 
   /// 拉取收件箱并自动注入本地打卡事实源 (核心无感同步方法)
   /// [ackOnServer]：主设备为 true（正式消费并通知服务端）；只读从设备为 false（仅本地临时叠加预览）
+  /// [deferAck]：为 true 时仅把待确认 ID 填入 [collectedAckIds]，由调用方在快照上传成功后调用 [ackInboxEntries]
   Future<int> syncInboxToLocal(
     RecordProvider recordProvider, {
     AiConfig? aiConfig,
     UserProfile? userProfile,
     void Function(Map<String, dynamic>)? onUsage,
     bool ackOnServer = true,
+    bool deferAck = false,
+    List<String>? collectedAckIds,
   }) {
     if (!isLoggedIn) return Future.value(0);
 
@@ -421,11 +458,53 @@ class SyncService extends ChangeNotifier {
       userProfile: userProfile,
       onUsage: onUsage,
       ackOnServer: ackOnServer,
+      deferAck: deferAck,
+      collectedAckIds: collectedAckIds,
     );
     _activeSyncFuture = future;
     return future.whenComplete(() {
       _activeSyncFuture = null;
     });
+  }
+
+  /// 向服务端正式确认收件箱条目已消费，仅在确认成功后才写入本地已处理集合
+  Future<bool> ackInboxEntries(List<String> ids) async {
+    if (!isLoggedIn || ids.isEmpty) return false;
+    final uniqueIds = ids.where((id) => id.isNotEmpty).toSet().toList();
+    if (uniqueIds.isEmpty) return false;
+
+    try {
+      final res = await _dio.post(
+        '$_serverUrl/api/v1/inbox/ack',
+        data: {'ids': uniqueIds, 'deviceId': _deviceId},
+        options: _authOptions(),
+      );
+      if (res.statusCode == 200) {
+        _processedInboxIds.addAll(uniqueIds);
+        await _saveProcessedInboxIds();
+        return true;
+      }
+      return false;
+    } on DioException catch (e) {
+      if (e.response?.statusCode == 401) {
+        await logout();
+      } else {
+        final err = _handleDioError(e);
+        if (err['code'] == 'PRIMARY_CHANGED') {
+          await updateRoleState(
+            isPrimary: false,
+            primaryDeviceId: err['primaryDeviceId'] as String?,
+            primaryDeviceName: err['primaryDeviceName'] as String?,
+            primaryEpoch: (err['primaryEpoch'] as num?)?.toInt(),
+          );
+        }
+      }
+      debugPrint('[SyncService] 确认消费收件箱异常: $e');
+      return false;
+    } catch (e) {
+      debugPrint('[SyncService] 确认消费收件箱异常: $e');
+      return false;
+    }
   }
 
   Future<int> _doSyncInboxToLocal(
@@ -434,6 +513,8 @@ class SyncService extends ChangeNotifier {
     UserProfile? userProfile,
     void Function(Map<String, dynamic>)? onUsage,
     bool ackOnServer = true,
+    bool deferAck = false,
+    List<String>? collectedAckIds,
   }) async {
     try {
       final res = await _dio.get(
@@ -487,7 +568,7 @@ class SyncService extends ChangeNotifier {
         final hasResolvedMeta = calories > 0 && content != '餐品打卡' && content != '临时运动' && !content.endsWith('打卡');
         if (hasResolvedMeta && matchesExisting(content, calories)) {
           if (ackOnServer) {
-            _processedInboxIds.add(id);
+            if (!deferAck) _processedInboxIds.add(id);
             ackIds.add(id);
           }
           continue;
@@ -601,7 +682,7 @@ class SyncService extends ChangeNotifier {
         // 3. 解析兜底后的最终幂等去重检查（防止原始热量/标题为占位符的条目在预览模式下重复入库）
         if (matchesExisting(content, calories)) {
           if (ackOnServer) {
-            _processedInboxIds.add(id);
+            if (!deferAck) _processedInboxIds.add(id);
             ackIds.add(id);
           }
           continue;
@@ -633,28 +714,21 @@ class SyncService extends ChangeNotifier {
         }
 
         if (ackOnServer) {
-          _processedInboxIds.add(id);
+          if (!deferAck) _processedInboxIds.add(id);
           ackIds.add(id);
         }
         newlyAddedCount++;
       }
 
-      // 异步持久化已处理 ID 集合
-      if (ackOnServer && _processedInboxIds.isNotEmpty) {
-        unawaited(_saveProcessedInboxIds());
-      }
-
       // 批量向服务端确认已消费 (仅主设备执行)
+      // - deferAck=true：交由 CloudAutoSyncService 在快照上传成功后显式调用 ackInboxEntries，杜绝“已消费但快照未更新”
+      // - deferAck=false：直接等待 ack 成功并持久化本地已处理 ID 集合
       if (ackOnServer && ackIds.isNotEmpty) {
-        final toAck = List<String>.from(ackIds);
-        unawaited(_dio.post(
-          '$_serverUrl/api/v1/inbox/ack',
-          data: {'ids': toAck, 'deviceId': _deviceId},
-          options: _authOptions(),
-        ).catchError((e) {
-          debugPrint('[SyncService] 后台异步确认消费异常: $e');
-          return Response(requestOptions: RequestOptions(), statusCode: 500);
-        }));
+        if (deferAck) {
+          collectedAckIds?.addAll(ackIds);
+        } else {
+          await ackInboxEntries(ackIds);
+        }
       }
 
       _lastSyncAt = DateTime.now().millisecondsSinceEpoch;
@@ -667,8 +741,10 @@ class SyncService extends ChangeNotifier {
       if (e.response?.statusCode == 401) {
         lastSyncError = '登录凭据已失效，请重新登录';
         await logout();
+      } else if (e.response?.statusCode == 404) {
+        lastSyncError = '同步接口不存在 (404)，请检查服务器地址是否为 $defaultServerUrl';
       } else if (e.response?.statusCode == 530) {
-        lastSyncError = 'Cloudflare 隧道离线 (530)，微服务重连中';
+        lastSyncError = '隧道离线 (530)，微服务重连中';
       } else {
         lastSyncError = '网络请求异常 (${e.response?.statusCode ?? e.type.name})';
       }

@@ -45,6 +45,14 @@ export function initDatabase() {
       expires_at    INTEGER NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS password_reset_tokens (
+      user_id       INTEGER PRIMARY KEY REFERENCES users(id),
+      code_hash     TEXT NOT NULL,
+      expires_at    INTEGER NOT NULL,
+      attempts      INTEGER NOT NULL DEFAULT 0,
+      created_at    INTEGER NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS pending_entries (
       id            TEXT PRIMARY KEY,
       user_id       INTEGER NOT NULL REFERENCES users(id),
@@ -114,6 +122,9 @@ function ensureSyncColumns() {
   }
   if (!userCols.has('primary_claimed_at')) {
     db.exec('ALTER TABLE users ADD COLUMN primary_claimed_at INTEGER');
+  }
+  if (!userCols.has('token_version')) {
+    db.exec('ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0');
   }
 
   const snapCols = new Set(db.prepare('PRAGMA table_info(sync_snapshots)').all().map((c) => c.name));

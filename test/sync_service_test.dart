@@ -12,6 +12,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 class _MockInboxAdapter implements HttpClientAdapter {
   final List<Map<String, dynamic>> pendingEntries;
   final List<List<String>> ackCalls = [];
+  int ackStatusCode = 200;
+  Map<String, dynamic> resetPasswordResponse = {'success': true, 'username': 'colorh', 'message': '密码重置成功，请使用新密码登录'};
+  int resetPasswordStatusCode = 200;
+  Map<String, dynamic>? lastResetPayload;
 
   _MockInboxAdapter(this.pendingEntries);
 
@@ -36,8 +40,20 @@ class _MockInboxAdapter implements HttpClientAdapter {
           : <String>[];
       ackCalls.add(ids);
       return ResponseBody.fromString(
-        jsonEncode({'success': true, 'consumedCount': ids.length}),
-        200,
+        jsonEncode(ackStatusCode == 200
+            ? {'success': true, 'consumedCount': ids.length}
+            : {'error': {'code': 'SERVER_ERROR', 'message': 'mock fail'}}),
+        ackStatusCode,
+        headers: {
+          Headers.contentTypeHeader: [Headers.jsonContentType],
+        },
+      );
+    }
+    if (options.path.endsWith('/api/v1/auth/reset-password')) {
+      lastResetPayload = options.data is Map ? Map<String, dynamic>.from(options.data as Map) : null;
+      return ResponseBody.fromString(
+        jsonEncode(resetPasswordResponse),
+        resetPasswordStatusCode,
         headers: {
           Headers.contentTypeHeader: [Headers.jsonContentType],
         },
@@ -65,7 +81,7 @@ void main() {
 
       expect(sync.isLoggedIn, isFalse);
       expect(sync.currentUsername, isNull);
-      expect(sync.serverUrl, 'https://api.zhiqing.fun');
+      expect(sync.serverUrl, 'https://frp.zhiqing.fun:53262');
 
       await sync.setServerUrl('http://127.0.0.1:3000/');
       expect(sync.serverUrl, 'http://127.0.0.1:3000');
@@ -275,6 +291,102 @@ void main() {
       } finally {
         sync.httpClientAdapterForTest = oldAdapter;
         await sync.logout();
+      }
+    });
+
+    test('deferAck 模式下先不发送 ack，仅在显式 ackInboxEntries 成功后才记录已消费', () async {
+      final sync = SyncService();
+      final oldAdapter = sync.httpClientAdapterForTest;
+      final mockAdapter = _MockInboxAdapter([
+        {
+          'id': 'defer-1',
+          'date': '2026-12-24',
+          'kind': 'meal',
+          'slot': 'breakfast',
+          'content': '水煮鸡蛋白',
+          'calories': 34,
+          'protein': 7,
+          'carbs': 1,
+          'fat': 0,
+          'source': 'qq_bot',
+        },
+      ]);
+
+      try {
+        SharedPreferences.setMockInitialValues({
+          'cloud_sync_token': 'mock-jwt',
+          'cloud_sync_username': 'colorh',
+        });
+        await sync.init();
+        sync.httpClientAdapterForTest = mockAdapter;
+
+        final recordProvider = RecordProvider(StorageService.instance);
+        final ackIds = <String>[];
+        final count = await sync.syncInboxToLocal(
+          recordProvider,
+          ackOnServer: true,
+          deferAck: true,
+          collectedAckIds: ackIds,
+        );
+
+        expect(count, 1);
+        expect(ackIds, ['defer-1']);
+        // 延迟 ack 模式下，拉取完成时绝不能提前发起 /ack
+        expect(mockAdapter.ackCalls, isEmpty);
+
+        // 若 ack 请求失败，本地也不得写入已处理 ID
+        mockAdapter.ackStatusCode = 500;
+        final failAck = await sync.ackInboxEntries(ackIds);
+        expect(failAck, isFalse);
+        final prefs = await SharedPreferences.getInstance();
+        expect(prefs.getStringList('cloud_sync_processed_inbox_ids'), isNull);
+
+        // 若 ack 请求成功，本地才记录已处理 ID
+        mockAdapter.ackStatusCode = 200;
+        final okAck = await sync.ackInboxEntries(ackIds);
+        expect(okAck, isTrue);
+        expect(prefs.getStringList('cloud_sync_processed_inbox_ids'), contains('defer-1'));
+      } finally {
+        sync.httpClientAdapterForTest = oldAdapter;
+        await sync.logout();
+      }
+    });
+
+    test('resetPassword 透传参数并正确解析成功与错误响应', () async {
+      final sync = SyncService();
+      final oldAdapter = sync.httpClientAdapterForTest;
+      final mockAdapter = _MockInboxAdapter([]);
+
+      try {
+        await sync.init();
+        sync.httpClientAdapterForTest = mockAdapter;
+
+        final okRes = await sync.resetPassword(
+          username: 'colorh',
+          code: '123456',
+          newPassword: 'newStrongPassword',
+        );
+        expect(okRes['success'], isTrue);
+        expect(mockAdapter.lastResetPayload, {
+          'username': 'colorh',
+          'code': '123456',
+          'newPassword': 'newStrongPassword',
+        });
+
+        mockAdapter.resetPasswordStatusCode = 400;
+        mockAdapter.resetPasswordResponse = {
+          'error': {'code': 'INVALID_RESET_CODE', 'message': '用户名或验证码无效或已过期'},
+        };
+        final errRes = await sync.resetPassword(
+          username: 'colorh',
+          code: '000000',
+          newPassword: 'newStrongPassword',
+        );
+        expect(errRes['success'], isFalse);
+        expect(errRes['code'], 'INVALID_RESET_CODE');
+        expect(errRes['message'], '用户名或验证码无效或已过期');
+      } finally {
+        sync.httpClientAdapterForTest = oldAdapter;
       }
     });
   });

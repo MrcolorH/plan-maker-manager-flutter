@@ -1,5 +1,6 @@
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
+import { db } from './db.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'zhiqing-super-secret-key-change-in-production-2026';
 
@@ -16,6 +17,7 @@ export function generateToken(user) {
     {
       userId: user.id,
       username: user.username,
+      tv: user.token_version ?? 0,
     },
     JWT_SECRET,
     { expiresIn: '30d' }
@@ -44,6 +46,11 @@ export async function authenticate(request, reply) {
 
   if (!decoded || !decoded.userId) {
     return reply.status(401).send({ error: { code: 'INVALID_TOKEN', message: '登录令牌无效或已过期' } });
+  }
+
+  const userRow = db.prepare('SELECT token_version FROM users WHERE id = ?').get(decoded.userId);
+  if (!userRow || (decoded.tv ?? 0) !== (userRow.token_version ?? 0)) {
+    return reply.status(401).send({ error: { code: 'TOKEN_REVOKED', message: '登录凭据已失效，请重新登录' } });
   }
 
   request.user = {

@@ -476,6 +476,7 @@ class _EntryEditSheetState extends State<_EntryEditSheet> {
   bool _syncToPlan = false;
   String? _aiDetail;
   List<FoodBreakdownItem>? _breakdownItems;
+  late String _slot;
 
   bool get _isEx => widget.entry.kind == 'exercise';
   bool get _isPlan => widget.entry.isPlan;
@@ -483,6 +484,7 @@ class _EntryEditSheetState extends State<_EntryEditSheet> {
   @override
   void initState() {
     super.initState();
+    _slot = kTypeCn.containsKey(widget.entry.slot) ? widget.entry.slot : 'lunch';
     _contentCtrl = TextEditingController(text: widget.entry.content);
     _calCtrl =
         TextEditingController(text: widget.entry.calories != null ? '${widget.entry.calories}' : '');
@@ -534,6 +536,12 @@ class _EntryEditSheetState extends State<_EntryEditSheet> {
   String get _planContent {
     if (_isEx) return _ex?.name ?? widget.entry.content;
     return _meal?.name ?? widget.entry.content;
+  }
+
+  /// 计划模板的「餐次」（计划项已删时退化为当前餐次）
+  String get _planSlot {
+    if (_isEx) return widget.entry.slot;
+    return _meal?.type ?? widget.entry.slot;
   }
 
   /// 计划模板的热量/消耗值（null = 自由餐/无计划值）
@@ -640,10 +648,13 @@ class _EntryEditSheetState extends State<_EntryEditSheet> {
     );
   }
 
-  /// 恢复为计划内容：内容/热量复位、备注清空、解除脱钩
+  /// 恢复为计划内容：内容/餐次/热量复位、备注清空、解除脱钩
   void _restoreToPlan() {
     if (!_canRestore) return;
     setState(() {
+      if (!_isEx && kTypeCn.containsKey(_planSlot)) {
+        _slot = _planSlot;
+      }
       _contentCtrl.text = _planContent;
       final pc = _planCal;
       _calCtrl.text = pc != null ? '$pc' : '';
@@ -709,13 +720,18 @@ class _EntryEditSheetState extends State<_EntryEditSheet> {
     final old = widget.entry;
     final date = widget.date;
     final records = context.read<RecordProvider>();
-    // 计划外条目恒脱钩；计划条目：内容与计划模板不一致即脱钩
-    final detachedNow = !_isPlan || old.detached || content != _planContent;
+    final targetSlot = _isEx ? old.slot : _slot;
+    final slotChanged = !_isEx && targetSlot != old.slot;
+    // 计划外条目恒脱钩；计划条目：内容或餐次与计划模板不一致即脱钩
+    final detachedNow = !_isPlan ||
+        old.detached ||
+        content != _planContent ||
+        (!_isEx && targetSlot != _planSlot);
     final dirtyNow = !_isPlan || old.caloriesDirty || (cal != _planCal);
     final updated = DayEntry(
       id: old.id,
       kind: old.kind,
-      slot: old.slot,
+      slot: targetSlot,
       time: old.time,
       content: content,
       calories: cal,
@@ -730,8 +746,16 @@ class _EntryEditSheetState extends State<_EntryEditSheet> {
       detail: _aiDetail,
       items: _breakdownItems,
     );
+    final wasChecked = records.isEntryChecked(date, old);
     final planProv = context.read<PlanProvider>();
     await records.updateDayEntry(date, updated);
+
+    // 若非计划加餐原本默认视为已打卡，改为正餐后保留其已打卡状态，避免热量悄然丢失
+    if (!checkAfter && wasChecked && slotChanged && old.slot == 'snack' && !_isPlan) {
+      if (!records.isEntryChecked(date, updated)) {
+        await records.toggleEntryCheck(date, updated, plan: widget.plan);
+      }
+    }
 
     // 若勾选同步更新长期计划
     if (_syncToPlan && _isPlan && !_isEx) {
@@ -799,7 +823,7 @@ class _EntryEditSheetState extends State<_EntryEditSheet> {
             Row(
               children: [
                 Text(
-                  '${_isEx ? '运动' : (kTypeCn[widget.entry.slot] ?? '')} · ${widget.entry.time}',
+                  '${_isEx ? '运动' : (kTypeCn[_slot] ?? '')} · ${widget.entry.time}',
                   style: const TextStyle(fontSize: 14, color: AppColors.textSub),
                 ),
                 if (widget.entry.detached && _isPlan) ...[
@@ -808,6 +832,42 @@ class _EntryEditSheetState extends State<_EntryEditSheet> {
                 ],
               ],
             ),
+            if (!_isEx) ...[
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  const Text('餐次：', style: TextStyle(fontSize: 12, color: AppColors.textSub)),
+                  ...kTypeCn.entries.map((e) {
+                    final selected = _slot == e.key;
+                    return GestureDetector(
+                      onTap: () => setState(() => _slot = e.key),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+                        decoration: BoxDecoration(
+                          color: selected ? AppColors.primaryBg : AppColors.tagBg,
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(
+                            color: selected ? AppColors.primary : Colors.transparent,
+                            width: 1,
+                          ),
+                        ),
+                        child: Text(
+                          e.value,
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: selected ? AppColors.primary : AppColors.textSub,
+                            fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+                          ),
+                        ),
+                      ),
+                    );
+                  }),
+                ],
+              ),
+            ],
             if (_isPlan)
               Padding(
                 padding: const EdgeInsets.only(top: 6),

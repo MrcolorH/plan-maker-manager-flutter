@@ -9,6 +9,7 @@ import bindingRoutes from './routes/binding.js';
 import inboxRoutes from './routes/inbox.js';
 import syncRoutes from './routes/sync.js';
 import updateRoutes from './routes/update.js';
+import summaryRoutes from './routes/summary.js';
 
 /** 创建并配置知轻同步微服务实例 */
 export async function createServer({ logger = { level: process.env.LOG_LEVEL || 'info' } } = {}) {
@@ -47,15 +48,23 @@ export async function createServer({ logger = { level: process.env.LOG_LEVEL || 
     done(new Fastify.errorCodes.FST_ERR_CTP_INVALID_MEDIA_TYPE(contentType || undefined), undefined);
   });
 
-  // 内部接口安全校验中间件 (严防 /internal/* 内部接口通过公网/Cloudflare 隧道被直接访问)
+  // 内部接口安全校验中间件 (严防 /internal/* 内部接口通过公网/Cloudflare/FRP 隧道被直接访问)
   fastify.addHook('onRequest', async (request, reply) => {
     if (request.url.startsWith('/internal/')) {
-      // 1. 凡是经由 Cloudflare 代理进来的请求，均携带 CF 专有头，或 Host 为公网域名，坚决拦截
-      const isCloudflare = Boolean(request.headers['cf-connecting-ip'] || request.headers['cf-ray'] || request.headers['cf-visitor']);
+      // 1. 凡是经由 Cloudflare 或 FRP 代理进来的请求，均携带代理专有头，或 Host 为公网域名，坚决拦截
+      const isProxied = Boolean(
+        request.headers['x-frp-proxy'] ||
+        request.headers['x-forwarded-for'] ||
+        request.headers['x-forwarded-proto'] ||
+        request.headers['x-real-ip'] ||
+        request.headers['cf-connecting-ip'] ||
+        request.headers['cf-ray'] ||
+        request.headers['cf-visitor']
+      );
       const host = (request.headers['host'] || '').toLowerCase();
       const isExternalHost = host.includes('zhiqing.fun') || (!host.includes('127.0.0.1') && !host.includes('localhost'));
 
-      if (isCloudflare || isExternalHost) {
+      if (isProxied || isExternalHost) {
         return reply.status(403).send({
           error: { code: 'FORBIDDEN', message: '内部敏感接口严禁通过公网访问' },
         });
@@ -83,6 +92,7 @@ export async function createServer({ logger = { level: process.env.LOG_LEVEL || 
   await fastify.register(inboxRoutes);
   await fastify.register(syncRoutes);
   await fastify.register(updateRoutes);
+  await fastify.register(summaryRoutes);
 
   return fastify;
 }

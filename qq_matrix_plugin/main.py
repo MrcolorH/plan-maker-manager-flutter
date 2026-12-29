@@ -5,6 +5,7 @@ import json
 import re
 import time
 import shutil
+import datetime
 import subprocess
 import urllib.request
 import urllib.error
@@ -138,31 +139,35 @@ def _strip_leading_qualifier(cmd, args):
         return parts[1].strip() if len(parts) > 1 else ""
     return args.strip()
 
-def _resolve_meal_slot(cmd="", args="", ai_slot=None, candidate_text="", user_raw=""):
+def _resolve_meal_slot(cmd="", args="", ai_slot=None):
     """
     按三级优先级判定餐次 slot (breakfast / lunch / dinner / snack):
-    1. 第一级（显式指令优先）：检测 cmd 或 args 开头关键词
-       含 '早' -> breakfast
-       含 '午' 或 '中' -> lunch
-       含 '晚' -> dinner
-       含 '加餐' 或 '零食' -> snack
+    1. 第一级（显式指令优先）：
+       - cmd 含明确餐次关键词
+       - 或 args 首词为明确餐次词，或短参数中出现完整双字餐次词（避免“鸡中翅/中份/昨晚剩菜”等单字误判）
     2. 第二级（AI 语义识别）：若一级未指定且 ai_slot 合法，则采用该值
     3. 第三级（本地当前时间兜底）：
        05:00 ~ 10:29 -> breakfast
-       10:30 ~ 14:29 -> lunch
-       14:30 ~ 16:59 -> snack
+       10:30 ~ 14:59 -> lunch
+       15:00 ~ 16:59 -> snack
        17:00 ~ 20:59 -> dinner
        21:00 ~ 04:59 -> snack
     """
     valid_slots = {"breakfast", "lunch", "dinner", "snack"}
+    explicit_slot_map = [
+        (("加餐", "零食", "下午茶", "夜宵", "宵夜"), "snack"),
+        (("早餐", "早饭"), "breakfast"),
+        (("午餐", "午饭", "中饭"), "lunch"),
+        (("晚餐", "晚饭"), "dinner"),
+    ]
 
-    def _match_keyword(text):
+    def _match_cmd_keyword(text):
         if not text:
             return None
         t = text.lower().strip()
-        # 优先检测加餐/零食，避免与正餐冲突
-        if "加餐" in t or "零食" in t:
-            return "snack"
+        for kws, slot_val in explicit_slot_map:
+            if any(k in t for k in kws):
+                return slot_val
         if "早" in t:
             return "breakfast"
         if "午" in t or "中" in t:
@@ -171,19 +176,29 @@ def _resolve_meal_slot(cmd="", args="", ai_slot=None, candidate_text="", user_ra
             return "dinner"
         return None
 
+    def _match_explicit_phrase(text):
+        if not text:
+            return None
+        t = text.lower().strip()
+        for kws, slot_val in explicit_slot_map:
+            if any(k in t for k in kws):
+                return slot_val
+        return None
+
     # 第一级：检测 cmd
-    slot = _match_keyword(cmd)
+    slot = _match_cmd_keyword(cmd)
     if slot:
         return slot
 
-    # 检测 args 开头关键词 (前 15 字符或第一个分词)
+    # 检测 args 首词或明确双字餐次词
     if args:
-        first_word = args.strip().split()[0] if args.strip() else ""
-        slot = _match_keyword(first_word)
+        stripped_args = args.strip()
+        first_word = stripped_args.split()[0] if stripped_args else ""
+        slot = _match_explicit_phrase(first_word)
         if slot:
             return slot
-        if len(args.strip()) <= 15:
-            slot = _match_keyword(args.strip())
+        if len(stripped_args) <= 15:
+            slot = _match_explicit_phrase(stripped_args)
             if slot:
                 return slot
 
@@ -196,59 +211,14 @@ def _resolve_meal_slot(cmd="", args="", ai_slot=None, candidate_text="", user_ra
     minutes = now.tm_hour * 60 + now.tm_min
     if 300 <= minutes <= 629:      # 05:00 ~ 10:29
         return "breakfast"
-    elif 630 <= minutes <= 869:    # 10:30 ~ 14:29
+    elif 630 <= minutes <= 899:    # 10:30 ~ 14:59
         return "lunch"
-    elif 870 <= minutes <= 1019:   # 14:30 ~ 16:59
+    elif 900 <= minutes <= 1019:   # 15:00 ~ 16:59
         return "snack"
     elif 1020 <= minutes <= 1259:  # 17:00 ~ 20:59
         return "dinner"
     else:                          # 21:00 ~ 04:59
         return "snack"
-
-FOOD_TRIGGER_CMDS = {"/food", "/eat", "/meal", "/calorie", "/饮食", "/热量"}
-
-def _extract_valid_user_desc(text):
-    """提取有效的用户餐食/运动原始描述；剥离 /food 等技能触发前缀，过滤纯指令与无效占位符"""
-    if not text:
-        return ""
-    s = text.strip()
-    if not s:
-        return ""
-    if s.startswith('/'):
-        parts = s.split(None, 1)
-        if len(parts) > 1 and parts[0].lower() in FOOD_TRIGGER_CMDS:
-            s = parts[1].strip()
-        else:
-            return ""
-    if not s or s.startswith('[CQ:') or s == '[图片]':
-        return ""
-    if s in ['确认', '好的', '退出', '导入知轻', '导入知青', '同步知轻']:
-        return ""
-    return s
-
-def get_last_user_message(qq_id):
-    """优先使用 QQMatrix 传入的会话级完整用户输入；兜底从运行日志检索"""
-    session_last = _extract_valid_user_desc(os.environ.get("QQMATRIX_LAST_USER_TEXT", ""))
-    if session_last:
-        return session_last
-
-    if not qq_id:
-        return ""
-    log_path = os.path.expanduser("~/.qqmatrix/logs/app.log")
-    if not os.path.exists(log_path):
-        return ""
-    try:
-        with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
-            lines = f.readlines()
-        for line in reversed(lines[-1000:]):
-            m = re.search(r'收到来自 .*?\(' + re.escape(str(qq_id)) + r'\) 的私聊:\s*(.+)', line)
-            if m:
-                desc = _extract_valid_user_desc(m.group(1))
-                if desc:
-                    return desc
-    except Exception:
-        pass
-    return ""
 
 def build_rich_content_local(assistant_text, user_raw, items):
     """本地高精度构建丰满输入框内容：包含菜品名、做法描述及全部食材明细，剔除 AI 废话"""
@@ -337,7 +307,8 @@ def convert_via_ai(text, user_raw="", explicit_kind=None):
         try:
             req_data = {
                 "model": api_model,
-                "user": f"zhiqing_sync_{int(time.time() * 1000)}_{os.getpid()}",
+                "user": "sys:zhiqing_sync",
+                "ephemeral": True,
                 "messages": [{"role": "user", "content": full_prompt}],
                 "temperature": 0.2
             }
@@ -502,19 +473,365 @@ def handle_bind(qq_id, args):
     except Exception:
         print("⚠️ 无法连接到本地知轻服务端，请确保知轻微服务已启动 (127.0.0.1:3000)")
 
+def handle_password_reset(qq_id):
+    group_id = os.environ.get("QQMATRIX_GROUP_ID", "").strip()
+    if group_id:
+        print("🔒 为保障账号安全，请在与萌萌的【私聊窗口】发送【重置密码】或【/resetpwd】获取验证码，切勿在群聊中操作。")
+        return
+
+    if not qq_id:
+        print("❌ 未获取到当前 QQ 号，无法申请密码重置验证码。")
+        return
+
+    url = f"{SERVER_BASE}/internal/account/password-reset-code"
+    payload = json.dumps({"qqId": qq_id}).encode("utf-8")
+    req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
+
+    try:
+        with urllib.request.urlopen(req, timeout=4) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            if data.get("success"):
+                code = data.get("code", "")
+                username = data.get("username", "")
+                print(
+                    f"🔐【知轻密码重置验证码】\n\n"
+                    f"关联账号：{username}\n"
+                    f"验证码：{code}\n\n"
+                    f"请在知轻 App [设置 → 云端同步 → 忘记密码？] 中填入上方账号、6 位验证码与新密码完成重置。\n"
+                    f"⚠️ 验证码 5 分钟内有效，单次使用，请勿转发给他人。"
+                )
+            else:
+                print(f"❌ 获取验证码失败: {data.get('message', '未知错误')}")
+    except urllib.error.HTTPError as e:
+        try:
+            err_body = json.loads(e.read().decode("utf-8"))
+            err = err_body.get("error", {})
+            if err.get("code") == "QQ_NOT_BOUND":
+                print(
+                    f"🔗 当前 QQ ({qq_id}) 尚未绑定知轻账号，无法通过萌萌重置密码。\n"
+                    f"👉 若您仍记得旧密码，请在 App 登录后绑定 QQ；否则请联系管理员协助重置。"
+                )
+            else:
+                print(f"❌ 获取验证码失败: {err.get('message', str(e))}")
+        except Exception:
+            print(f"❌ 服务端响应错误: {e.code}")
+    except Exception:
+        print("⚠️ 无法连接到本地知轻服务端，请确保知轻微服务已启动 (127.0.0.1:3000)")
+
+def _parse_query_date(args: str) -> str:
+    """支持默认今天，或传入 '昨天' / '前天' / 'YYYY-MM-DD'"""
+    today = datetime.date.today()
+    t = (args or "").strip().lower()
+    if t in ("昨天", "昨日", "yesterday"):
+        return (today - datetime.timedelta(days=1)).isoformat()
+    if t in ("前天",):
+        return (today - datetime.timedelta(days=2)).isoformat()
+    m = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", t)
+    if m:
+        return m.group(1)
+    return today.isoformat()
+
+def _format_text_fallback(data: dict) -> str:
+    user = data.get("user") or {}
+    targets = data.get("targets") or {}
+    s = data.get("summary") or {}
+    date_str = data.get("date", "")
+    lines = [
+        f"📊 知轻每日能量账单 ({date_str}) · @{user.get('username', '知轻用户')}",
+        f"🍽️ 今日摄入：{s.get('intake', 0)} / {targets.get('calories', 0)} kcal",
+        f"🔥 今日消耗：{s.get('totalBurn', 0)} kcal（基础 {s.get('baseBurn', 0)} + 运动 {s.get('exerciseBurn', 0)}）",
+        f"⚖️ 热量缺口：{s.get('deficit', 0)} kcal",
+        f"🥩 营养素：蛋白 {s.get('protein', 0)}/{targets.get('protein', 0)}g | 碳水 {s.get('carbs', 0)}/{targets.get('carbs', 0)}g | 脂肪 {s.get('fat', 0)}/{targets.get('fat', 0)}g",
+        f"✅ 计划打卡：{s.get('doneCount', 0)}/{s.get('taskCount', 0)} 项",
+    ]
+    return "\n".join(lines)
+
+def handle_daily_summary(qq_id, args=""):
+    if not qq_id:
+        print("❌ 未获取到当前 QQ 号，无法查询云端记录。")
+        return
+
+    target_date = _parse_query_date(args)
+    qs = urllib.parse.urlencode({"qqId": qq_id, "date": target_date})
+    url = f"{SERVER_BASE}/internal/summary/daily?{qs}"
+
+    try:
+        with urllib.request.urlopen(url, timeout=6) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        try:
+            err_body = json.loads(e.read().decode("utf-8"))
+            err = err_body.get("error", {})
+            if err.get("code") == "QQ_NOT_BOUND":
+                print(
+                    f"🔗 当前 QQ ({qq_id}) 尚未绑定知轻账号。\n"
+                    "👉 请在知轻 App [设置 -> 云端同步] 点击【绑定 QQ 快捷录入】获取 6 位数字码，并在本窗口发送：/bind <绑定码>"
+                )
+            else:
+                print(f"❌ 查询失败: {err.get('message', str(e))}")
+        except Exception:
+            print(f"❌ 服务端响应错误: {e.code}")
+        return
+    except Exception as e:
+        print(f"⚠️ 无法连接到本地知轻服务端，请确保知轻微服务已启动 (127.0.0.1:3000): {e}")
+        return
+
+    try:
+        from card_renderer import render_daily_card_png
+        png_path = render_daily_card_png(data)
+    except Exception:
+        png_path = None
+
+    if png_path and os.path.exists(png_path):
+        print(f"[CQ:image,file=file://{png_path}]")
+    else:
+        print(_format_text_fallback(data))
+
+SLOT_CN_NAMES = {
+    "breakfast": "早餐",
+    "lunch": "午餐",
+    "dinner": "晚餐",
+    "snack": "加餐",
+}
+
+def _extract_date_and_rest(args: str) -> tuple[str, str]:
+    """从参数中提取可选日期 (昨天/昨日/前天/YYYY-MM-DD)，并返回 (date_str, remaining_args)"""
+    today = datetime.date.today()
+    tokens = (args or "").strip().split()
+    target_date = today.isoformat()
+    rest = []
+    date_found = False
+    for tok in tokens:
+        low = tok.lower()
+        if not date_found:
+            if low in ("昨天", "昨日", "yesterday"):
+                target_date = (today - datetime.timedelta(days=1)).isoformat()
+                date_found = True
+                continue
+            if low in ("前天",):
+                target_date = (today - datetime.timedelta(days=2)).isoformat()
+                date_found = True
+                continue
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", low):
+                target_date = low
+                date_found = True
+                continue
+        rest.append(tok)
+    return target_date, " ".join(rest).strip()
+
+def _entry_label(entry: dict) -> str:
+    if entry.get("kind") == "exercise":
+        return "运动"
+    return SLOT_CN_NAMES.get(str(entry.get("slot") or "").lower(), "餐品")
+
+def _format_pending_line(entry: dict) -> str:
+    idx = entry.get("index", "?")
+    label = _entry_label(entry)
+    tm = entry.get("time") or ""
+    tm_part = f" {tm}" if tm else ""
+    title = entry.get("title") or ("临时运动" if entry.get("kind") == "exercise" else "餐品打卡")
+    cal = entry.get("calories", 0)
+    cal_str = f"-{cal} kcal" if entry.get("kind") == "exercise" else f"{cal} kcal"
+    return f"  {idx}. [{label}]{tm_part} {title} · {cal_str}"
+
+def _format_pending_list(entries: list, target_date: str, consumed_count: int = 0, header: str = "") -> str:
+    title = header or f"📋 {target_date} 待同步云端记录（共 {len(entries)} 条）："
+    lines = [title]
+    for e in entries:
+        lines.append(_format_pending_line(e))
+    lines.append("")
+    lines.append("👉 删除方式：")
+    lines.append("  • 删除记录 <序号>（如：删除记录 1）")
+    lines.append("  • 删除记录 <餐次/关键词>（如：删除记录 晚餐）")
+    lines.append("  • 撤销导入（直接删除最新一条待同步记录）")
+    if consumed_count > 0:
+        lines.append(f"ℹ️ 另有 {consumed_count} 条记录已同步至 App，如需修改餐次或删除请直接在 App 操作。")
+    return "\n".join(lines)
+
+def _match_delete_filter(cmd: str, text: str) -> tuple[str | None, str | None]:
+    """解析 cmd 或参数文本中的餐次/类型过滤，返回 (kind_filter, slot_filter)"""
+    cmd_slot_map = [
+        (("早餐", "早饭"), "breakfast"),
+        (("午餐", "午饭", "中饭"), "lunch"),
+        (("晚餐", "晚饭"), "dinner"),
+        (("加餐", "零食", "下午茶", "夜宵", "宵夜"), "snack"),
+    ]
+    c = (cmd or "").lower().strip()
+    if c.startswith("删除") and ("运动" in c or "消耗" in c):
+        return "exercise", None
+    for kws, slot_val in cmd_slot_map:
+        if any(k in c for k in kws) and c.startswith(("删除", "撤销", "撤回")):
+            return "meal", slot_val
+
+    t = (text or "").lower().strip()
+    if t in ("运动", "消耗", "运动消耗", "exercise"):
+        return "exercise", None
+    for kws, slot_val in cmd_slot_map:
+        if t in kws:
+            return "meal", slot_val
+    return None, None
+
+def _delete_pending_by_id(qq_id: str, entry: dict):
+    url = f"{SERVER_BASE}/internal/inbox/delete"
+    payload = json.dumps({"qqId": qq_id, "id": entry.get("id")}).encode("utf-8")
+    req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            if data.get("success"):
+                deleted = data.get("deleted") or entry
+                remaining = int(data.get("remainingCount") or 0)
+                is_ex = deleted.get("kind") == "exercise"
+                label = _entry_label(deleted)
+                title = deleted.get("title") or ("临时运动" if is_ex else "餐品打卡")
+                cal = deleted.get("calories", 0)
+                cal_str = f"-{cal} kcal" if is_ex else f"{cal} kcal"
+                reimport_hint = "【导入运动】" if is_ex else "正确餐次指令（如【导入午餐】或【导入加餐】）"
+                lines = [
+                    f"🗑️ 已删除待同步记录【{label}】：{title} ({cal_str})",
+                    "✅ 该条记录不会再同步至知轻 App。",
+                    f"👉 如需重录，请长按引用原估算消息并回复{reimport_hint}。",
+                ]
+                if remaining > 0:
+                    lines.append(f"📋 当日还剩 {remaining} 条待同步记录。")
+                print("\n".join(lines))
+            else:
+                print(f"❌ 删除失败: {data.get('message', '未知错误')}")
+    except urllib.error.HTTPError as e:
+        try:
+            err_body = json.loads(e.read().decode("utf-8"))
+            msg = err_body.get("error", {}).get("message", str(e))
+            print(f"❌ {msg}")
+        except Exception:
+            print(f"❌ 服务端响应错误: {e.code}")
+    except Exception as e:
+        print(f"⚠️ 无法连接到本地知轻服务端，请确保知轻微服务已启动 (127.0.0.1:3000): {e}")
+
+def handle_delete(qq_id, args="", cmd=""):
+    if not qq_id:
+        print("❌ 未获取到当前 QQ 号，无法删除云端记录。")
+        return
+
+    target_date, rest = _extract_date_and_rest(args)
+    qs = urllib.parse.urlencode({"qqId": qq_id, "date": target_date})
+    url = f"{SERVER_BASE}/internal/inbox/list?{qs}"
+
+    try:
+        with urllib.request.urlopen(url, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        try:
+            err_body = json.loads(e.read().decode("utf-8"))
+            err = err_body.get("error", {})
+            if err.get("code") == "UNBOUND_QQ":
+                print(
+                    f"🔗 当前 QQ ({qq_id}) 尚未绑定知轻账号。\n"
+                    "👉 请在知轻 App [设置 -> 云端同步] 点击【绑定 QQ 快捷录入】获取 6 位数字码，并在本窗口发送：/bind <绑定码>"
+                )
+            else:
+                print(f"❌ 查询待同步记录失败: {err.get('message', str(e))}")
+        except Exception:
+            print(f"❌ 服务端响应错误: {e.code}")
+        return
+    except Exception as e:
+        print(f"⚠️ 无法连接到本地知轻服务端，请确保知轻微服务已启动 (127.0.0.1:3000): {e}")
+        return
+
+    entries = data.get("entries") or []
+    consumed_count = int(data.get("consumedCount") or 0)
+
+    if not entries:
+        if consumed_count > 0:
+            print(
+                f"📭 {target_date} 暂无待同步的云端记录可删（已有 {consumed_count} 条记录已同步至 App）。\n"
+                "💡 已同步记录请直接在知轻 App 中修改餐次（支持早餐/午餐/晚餐/加餐互转）或删除。"
+            )
+        else:
+            print(f"📭 {target_date} 暂无待同步的云端记录。")
+        return
+
+    cmd_norm = (cmd or "").lower().strip()
+    is_undo_cmd = cmd_norm in ("undo", "撤销导入", "撤回导入", "撤销记录")
+    rest_clean = rest.strip()
+    rest_low = rest_clean.lower()
+
+    cmd_kind_filter, cmd_slot_filter = _match_delete_filter(cmd_norm, "")
+    arg_kind_filter, arg_slot_filter = _match_delete_filter("", rest_clean)
+    kind_filter = cmd_kind_filter or arg_kind_filter
+    slot_filter = cmd_slot_filter or arg_slot_filter
+
+    # 1. 撤销最新 / 上一条
+    if (is_undo_cmd and not rest_clean) or rest_low in ("上一条", "最新", "最后", "last", "latest"):
+        pool = entries
+        if kind_filter:
+            pool = [e for e in entries if e.get("kind") == kind_filter and (not slot_filter or e.get("slot") == slot_filter)]
+        if not pool:
+            print(_format_pending_list(entries, target_date, consumed_count, header=f"未找到匹配的待同步记录，{target_date} 当前待同步列表如下："))
+            return
+        _delete_pending_by_id(qq_id, pool[-1])
+        return
+
+    # 2. 按序号删除（支持 "1" 或 "#1"）
+    idx_match = re.fullmatch(r"#?(\d+)", rest_clean)
+    if idx_match:
+        target_idx = int(idx_match.group(1))
+        matched = [e for e in entries if int(e.get("index") or 0) == target_idx]
+        if not matched:
+            print(f"❌ 序号 {target_idx} 超出范围（当前共 {len(entries)} 条）。\n")
+            print(_format_pending_list(entries, target_date, consumed_count))
+            return
+        _delete_pending_by_id(qq_id, matched[0])
+        return
+
+    # 3. 无过滤参数：列出当日待同步清单供选择
+    if not rest_clean and not kind_filter:
+        print(_format_pending_list(entries, target_date, consumed_count))
+        return
+
+    # 4. 按餐次/类型/关键词筛选
+    if kind_filter:
+        matches = [
+            e for e in entries
+            if e.get("kind") == kind_filter and (not slot_filter or e.get("slot") == slot_filter)
+        ]
+        filter_label = "运动" if kind_filter == "exercise" else SLOT_CN_NAMES.get(slot_filter or "", "餐食")
+    else:
+        kw = rest_low
+        matches = [
+            e for e in entries
+            if kw in str(e.get("title") or "").lower() or kw in str(e.get("content") or "").lower()
+        ]
+        filter_label = rest_clean
+
+    if not matches:
+        print(f"未找到匹配「{filter_label}」的待同步记录。\n")
+        print(_format_pending_list(entries, target_date, consumed_count))
+        return
+
+    if len(matches) == 1:
+        _delete_pending_by_id(qq_id, matches[0])
+        return
+
+    # 多条匹配时列出编号供确认，严禁误删
+    print(_format_pending_list(
+        matches,
+        target_date,
+        consumed_count,
+        header=f"📋 找到 {len(matches)} 条匹配「{filter_label}」的待同步记录，请指定序号删除：",
+    ))
+
 def handle_sync(qq_id, args, sender_name, cmd=""):
-    # 候选文本提取优先级：
+    # 候选文本提取优先级（严禁回退至历史会话或扫描日志，彻底杜绝跨餐/跨会话污染）：
     # 1. 显式引用回复的消息 (QQMATRIX_QUOTED_TEXT)
-    # 2. 指令携带的实质描述参数 (剥离前导餐次/运动修饰词后非空)
-    # 3. 会话历史中助手的上一条消息 (QQMATRIX_PRECEDING_TEXT)
+    # 2. 指令自带的实质描述参数 (剥离前导餐次/运动修饰词后非空)
+    # 若两者皆空，直接提示用户长按引用需要导入的对话消息。
     quoted_raw = os.environ.get("QQMATRIX_QUOTED_TEXT", "").strip()
-    preceding = os.environ.get("QQMATRIX_PRECEDING_TEXT", "").strip()
     reply_id = os.environ.get("QQMATRIX_REPLY_ID", "").strip()
 
-    # 剥离 CQ 码以识别是否包含可读文本（若用户引用了纯图片或拉取失败，禁止静默回退到上一条记录）
+    # 剥离 CQ 码以识别是否包含可读文本（若用户引用了纯图片或拉取失败，禁止误导）
     quoted = re.sub(r'\[CQ:[^\]]+\]', '', quoted_raw).strip() if quoted_raw else ""
     if (reply_id or "[CQ:reply" in args) and not quoted:
-        print("⚠️ 未能读取到您引用的有效文字内容（可能引用的是纯图片或已过期消息），已取消本次导入以防误录上一条记录。请长按引用机器人发出的热量估算文字消息再回复【导入知轻】或【导入运动】，也可直接发送：导入运动 慢跑30分钟。")
+        print("⚠️ 未能读取到您引用的有效文字内容（可能引用的是纯图片或已过期消息），已取消本次导入。请长按引用包含热量估算结果的文字对话再回复【导入知轻】或【导入运动】，也可直接发送：导入运动 慢跑30分钟。")
         return
 
     explicit_kind = _detect_explicit_kind(cmd, args)
@@ -522,23 +839,14 @@ def handle_sync(qq_id, args, sender_name, cmd=""):
 
     if quoted:
         candidate_text = quoted
-        source_mode = "quoted"
     elif clean_args:
         candidate_text = clean_args
-        source_mode = "args"
-    elif preceding:
-        candidate_text = preceding
-        source_mode = "preceding"
     else:
-        print("💡 请长按引用包含热量估算的消息并回复【导入知轻】/【导入运动】，或直接发送如：导入运动 慢跑30分钟，跳绳10分钟！")
+        print("💡 请先长按引用一段包含热量估算或运动消耗结果的对话消息，再回复【导入知轻】或【导入运动】（也可直接发送如：导入运动 慢跑30分钟）。")
         return
 
-    # 1. 仅在延续上一轮对话导入时，才从日志补充用户最近一条原始描述；
-    #    引用历史消息或直接在指令里写明内容时，严禁抓取最新日志造成污染！
-    user_raw_desc = get_last_user_message(qq_id) if source_mode == "preceding" else ""
-
-    # 2. 套用知轻专业提示词交由 AI 完成高精度结构化转换
-    ai_result = convert_via_ai(candidate_text, user_raw=user_raw_desc, explicit_kind=explicit_kind)
+    # 1. 套用知轻专业提示词交由 AI 完成高精度结构化转换（仅转换本次引用或显式传入的内容，绝不拼接历史用户输入）
+    ai_result = convert_via_ai(candidate_text, explicit_kind=explicit_kind)
 
     if not ai_result:
         print("❌ AI 结构化解析失败：未能成功将估算内容转换为有效数据，已取消本次导入。请检查大模型网关状态后重试。")
@@ -548,9 +856,9 @@ def handle_sync(qq_id, args, sender_name, cmd=""):
     final_kind = explicit_kind or ("exercise" if ai_kind == "exercise" else "meal")
     is_exercise = final_kind == "exercise"
 
-    # 3. 智能判定餐次 slot (仅餐食需要；运动固定为空)
+    # 2. 智能判定餐次 slot (仅餐食需要；运动固定为空)
     ai_slot = ai_result.get("slot") if ai_result else None
-    resolved_slot = "" if is_exercise else _resolve_meal_slot(cmd, args, ai_slot, candidate_text, user_raw_desc)
+    resolved_slot = "" if is_exercise else _resolve_meal_slot(cmd, args, ai_slot)
 
     # 4. 组装发送给知轻云端服务的负载
     url = f"{SERVER_BASE}/internal/hooks/skill-exit"
@@ -637,10 +945,12 @@ def handle_sync(qq_id, args, sender_name, cmd=""):
                     lines.append("📱 打开手机知轻 App 首页（或下拉刷新），即可自动同步入账✨")
 
                 active_skill = os.environ.get("QQMATRIX_ACTIVE_SKILL", "").strip()
-                if active_skill == "meal_calorie_estimator":
-                    lines.append("🍃 已自动为您结束本次饮食估算模式。")
+                should_detach = active_skill in ("meal_calorie_estimator", "exercise_burn_estimator")
+                if should_detach:
+                    end_label = "运动估算" if active_skill == "exercise_burn_estimator" else "饮食估算"
+                    lines.append(f"🍃 已自动为您结束本次{end_label}模式。")
                 print("\n".join(lines))
-                if active_skill == "meal_calorie_estimator":
+                if should_detach:
                     print(f"__QQMATRIX_ACTION__:detach_skill:{active_skill}")
             else:
                 note = data.get("note", "导入失败")
@@ -670,6 +980,7 @@ def main():
             cmd = first_arg.lower()
 
     bind_commands = ["bind", "绑定"]
+    reset_commands = ["resetpwd", "重置密码", "忘记密码", "找回密码"]
     sync_commands = [
         "sync", "导入", "记入", "同步",
         "导入知轻", "同步知轻", "记入知轻", "导入云端", "同步到知轻", "导入知青", "同步知青", "记入知青",
@@ -683,11 +994,26 @@ def main():
         "导入运动消耗", "记入运动消耗", "同步运动消耗"
     ]
     invite_commands = ["invite", "邀请码", "生成邀请码", "创建邀请码"]
+    summary_commands = [
+        "今日记录", "今日总结", "今日摄入", "今日消耗", "今日热量",
+        "热量统计", "能量账单", "日报", "总结", "今日", "today", "stats"
+    ]
+    delete_commands = [
+        "del", "delete", "undo",
+        "删除记录", "删除导入", "撤销导入", "撤回导入", "撤销记录", "删除今日",
+        "删除早餐", "删除午餐", "删除中饭", "删除晚餐", "删除晚饭", "删除加餐", "删除运动"
+    ]
 
     if cmd in bind_commands:
         handle_bind(qq_id, args)
+    elif cmd in reset_commands or any(cmd.startswith(s) for s in reset_commands):
+        handle_password_reset(qq_id)
     elif cmd in invite_commands or any(cmd.startswith(s) for s in invite_commands):
         handle_invite(qq_id, args)
+    elif cmd in summary_commands or any(cmd.startswith(s) for s in summary_commands):
+        handle_daily_summary(qq_id, args)
+    elif cmd in delete_commands:
+        handle_delete(qq_id, args, cmd=cmd)
     elif cmd in sync_commands or any(cmd.startswith(s) for s in sync_commands):
         handle_sync(qq_id, args, sender_name, cmd=cmd)
     else:
